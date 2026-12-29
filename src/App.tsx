@@ -1,0 +1,4036 @@
+import React, { useState, useEffect } from 'react';
+import {
+  Shield,
+  FolderPlus,
+  Sparkles,
+  Calculator,
+  BookOpen,
+  FileText,
+  FileSpreadsheet,
+  Printer,
+  Award,
+  Layers,
+  Server,
+  CheckSquare,
+  RefreshCw,
+  Plus,
+  Trash2,
+  Edit3,
+  ExternalLink,
+  AlertCircle,
+  CheckCircle2,
+  Menu,
+  ChevronRight,
+  Copy,
+  Search,
+  Command,
+  BarChart3,
+  Users,
+} from 'lucide-react';
+import {
+  VAPTWorkspaceState,
+  Audit,
+  Finding,
+  AssessmentType,
+  SeverityLevel,
+  FindingStatus,
+  PoCEvidence,
+  ScopeAsset,
+  ComplianceSettings,
+  ReusableLibraryItem,
+} from './types/vapt';
+import { INITIAL_VAPT_STATE, makeTerminalSvgDataUrl } from './data/seedData';
+import {
+  computeClosureReadiness,
+  getContextualOwaspLabel,
+  groupFindingsByAsset,
+} from './utils/cvss';
+import { getNextFindingIdByKey } from './utils/analytics';
+import {
+  SEVERITY_BADGE_CLASS,
+  SEVERITY_TEXT_CLASS,
+} from './utils/severityColors';
+import {
+  generateWordReportDocx,
+  generateExcelTrackerXlsx,
+} from './utils/reportExporter';
+import { CVSSCalculatorModal } from './components/CVSSCalculatorModal';
+import { PoCAnnotatorModal } from './components/PoCAnnotatorModal';
+import { PoCFolderImporter } from './components/PoCFolderImporter';
+import { RetestLoopManager } from './components/RetestLoopManager';
+import { ClientPortalView } from './components/ClientPortalView';
+import { AnalyticsDashboard } from './components/AnalyticsDashboard';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
+import {
+  EnterpriseSidebar,
+  MainSection,
+  AuditTab,
+} from './components/EnterpriseSidebar';
+
+const STORAGE_KEY = 'aegis_vapt_workspace_v1';
+const SIDEBAR_COLLAPSED_KEY = 'aegis_vapt_sidebar_collapsed';
+
+const ASSESSMENT_TYPES: AssessmentType[] = [
+  'Web Application',
+  'Mobile App (Android / iOS)',
+  'Network & Infrastructure',
+  'API Security',
+  'Cloud & Config Review',
+  'Source Code Review',
+];
+
+const AUDIT_TAB_LABELS: Record<AuditTab, string> = {
+  findings: 'Findings & AI Writeup',
+  importer: 'PoC Folder & ZIP Importer',
+  retesting: 'Stage 2 Retesting Loop',
+  scope: 'Scope & Asset Inventory',
+  compliance: 'Scoring & Compliance Matrix',
+  deliverables: '3 Word Templates & Excel Engine',
+};
+
+export default function App() {
+  const [state, setState] = useState<VAPTWorkspaceState>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.clients?.length && parsed?.audits?.length) {
+          return parsed;
+        }
+      }
+    } catch {
+      // fall through to seed data
+    }
+    return INITIAL_VAPT_STATE;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch (e) {
+      console.warn('localStorage quota warning:', e);
+    }
+  }, [state]);
+
+  const [clientPortalMode, setClientPortalMode] = useState<boolean>(() =>
+    window.location.pathname.startsWith('/portal/')
+  );
+  const [selectedClientId, setSelectedClientId] = useState<string>(
+    state.clients[0]?.id || 'client-apex'
+  );
+  const [selectedAuditId, setSelectedAuditId] = useState<string>(
+    state.audits[0]?.id || 'audit-apex-web-customer'
+  );
+  const [mainSection, setMainSection] = useState<MainSection>('portfolio');
+  const [auditTab, setAuditTab] = useState<AuditTab>('findings');
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [showAuditAnalytics, setShowAuditAnalytics] = useState(false);
+
+  // Findings tab sub-states
+  const [groupingMode, setGroupingMode] = useState<'vulnerability' | 'asset'>(
+    'vulnerability'
+  );
+  const [findingSearchQuery, setFindingSearchQuery] = useState('');
+  const [findingSeverityFilter, setFindingSeverityFilter] = useState('ALL');
+  const [findingStatusFilter, setFindingStatusFilter] = useState('ALL');
+  const [selectedFindingId, setSelectedFindingId] = useState<string>(
+    state.audits[0]?.findings[0]?.id || ''
+  );
+  const [selectedFindingIds, setSelectedFindingIds] = useState<string[]>([]);
+  const [bulkOwnerInput, setBulkOwnerInput] = useState('');
+  const [showCvssModal, setShowCvssModal] = useState(false);
+  const [annotatingPoc, setAnnotatingPoc] = useState<PoCEvidence | null>(null);
+  const [aiGeneratingId, setAiGeneratingId] = useState<string | null>(null);
+  const [batchAiRunning, setBatchAiRunning] = useState(false);
+  const [aiStatusBanner, setAiStatusBanner] = useState<{
+    type: 'info' | 'success' | 'error';
+    message: string;
+  } | null>(null);
+
+  // Portfolio filters
+  const [portfolioSearch, setPortfolioSearch] = useState('');
+  const [portfolioStageFilter, setPortfolioStageFilter] = useState('ALL');
+
+  // Knowledge Base / Library filters & modal
+  const [librarySearch, setLibrarySearch] = useState('');
+  const [libraryCategoryFilter, setLibraryCategoryFilter] = useState('ALL');
+  const [showNewLibraryModal, setShowNewLibraryModal] = useState(false);
+  const [newLibTitle, setNewLibTitle] = useState('');
+  const [newLibCategory, setNewLibCategory] =
+    useState<AssessmentType>('Web Application');
+  const [newLibSeverity, setNewLibSeverity] = useState<SeverityLevel>('High');
+  const [newLibDesc, setNewLibDesc] = useState('');
+  const [newLibImpact, setNewLibImpact] = useState('');
+  const [newLibRemediation, setNewLibRemediation] = useState('');
+
+  // Scope bulk paste
+  const [bulkScopeText, setBulkScopeText] = useState('');
+  const [scopeSearch, setScopeSearch] = useState('');
+
+  // New Audit Modal
+  const [showNewAuditModal, setShowNewAuditModal] = useState(false);
+  const [newAuditTitle, setNewAuditTitle] = useState('');
+  const [newAuditClientId, setNewAuditClientId] = useState(selectedClientId);
+  const [newAuditType, setNewAuditType] =
+    useState<AssessmentType>('Web Application');
+
+  // New Client Modal
+  const [showNewClientModal, setShowNewClientModal] = useState(false);
+  const [newClientName, setNewClientName] = useState('');
+  const [newClientIndustry, setNewClientIndustry] = useState(
+    'FinTech & Payments'
+  );
+  const [newClientContact, setNewClientContact] = useState('');
+
+  const activeAudit =
+    state.audits.find((a) => a.id === selectedAuditId) || state.audits[0];
+  const activeClient =
+    state.clients.find((c) => c.id === activeAudit?.clientId) ||
+    state.clients.find((c) => c.id === selectedClientId) ||
+    state.clients[0];
+
+  const filteredAuditFindings = (activeAudit?.findings || []).filter((f) => {
+    if (
+      findingSeverityFilter !== 'ALL' &&
+      f.severity !== findingSeverityFilter
+    ) {
+      return false;
+    }
+    if (
+      findingStatusFilter !== 'ALL' &&
+      f.currentStatus !== findingStatusFilter
+    ) {
+      return false;
+    }
+    if (findingSearchQuery.trim()) {
+      const q = findingSearchQuery.toLowerCase();
+      return (
+        f.title.toLowerCase().includes(q) ||
+        f.findingCode.toLowerCase().includes(q) ||
+        f.assetName.toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  const activeFinding =
+    activeAudit?.findings.find((f) => f.id === selectedFindingId) ||
+    filteredAuditFindings[0] ||
+    activeAudit?.findings[0] ||
+    null;
+
+  // Persist sidebar rail state
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(sidebarCollapsed));
+    } catch {
+      // ignore storage failure
+    }
+  }, [sidebarCollapsed]);
+
+  // Clear bulk selections when switching audits
+  useEffect(() => {
+    setSelectedFindingIds([]);
+  }, [selectedAuditId]);
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K (Command Palette) & J/K (Findings triage)
+  useEffect(() => {
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (
+        commandPaletteOpen ||
+        showCvssModal ||
+        annotatingPoc ||
+        showNewAuditModal ||
+        showNewClientModal ||
+        showNewLibraryModal ||
+        clientPortalMode
+      ) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      if (
+        mainSection === 'audit' &&
+        auditTab === 'findings' &&
+        groupingMode === 'vulnerability' &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        const key = e.key.toLowerCase();
+        if (key === 'j' || key === 'k') {
+          const ids = filteredAuditFindings.map((f) => f.id);
+          const nextId = getNextFindingIdByKey(
+            ids,
+            activeFinding?.id || '',
+            key === 'j' ? 'next' : 'prev'
+          );
+          if (nextId) {
+            e.preventDefault();
+            setSelectedFindingId(nextId);
+          }
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [
+    commandPaletteOpen,
+    showCvssModal,
+    annotatingPoc,
+    showNewAuditModal,
+    showNewClientModal,
+    showNewLibraryModal,
+    clientPortalMode,
+    mainSection,
+    auditTab,
+    groupingMode,
+    filteredAuditFindings,
+    activeFinding,
+  ]);
+
+  // Portfolio KPIs
+  const totalActiveClients = state.clients.length;
+  const stage1AuditsCount = state.audits.filter(
+    (a) => a.stage === 'Stage 1'
+  ).length;
+  const stage2AuditsCount = state.audits.filter(
+    (a) => a.stage === 'Stage 2'
+  ).length;
+  const allFindings = state.audits.flatMap((a) => a.findings);
+  const openCritHighCount = allFindings.filter(
+    (f) =>
+      f.currentStatus !== 'Closed' &&
+      (f.severity === 'Critical' || f.severity === 'High')
+  ).length;
+  const pendingRetestRequestsCount = allFindings.filter((f) =>
+    Boolean(f.clientRetestRequest?.pending)
+  ).length;
+  const auditsReadyForClosureCount = state.audits.filter(
+    (a) =>
+      computeClosureReadiness(a.findings, a.riskAcceptedOverride)
+        .isReadyForClosure
+  ).length;
+
+  const globalSevCounts: Record<SeverityLevel, number> = {
+    Critical: allFindings.filter((f) => f.severity === 'Critical').length,
+    High: allFindings.filter((f) => f.severity === 'High').length,
+    Medium: allFindings.filter((f) => f.severity === 'Medium').length,
+    Low: allFindings.filter((f) => f.severity === 'Low').length,
+    Info: allFindings.filter((f) => f.severity === 'Info').length,
+  };
+  const globalClosedCount = allFindings.filter(
+    (f) => f.currentStatus === 'Closed'
+  ).length;
+
+  const updateAudit = (updatedAudit: Audit) => {
+    setState((prev) => ({
+      ...prev,
+      audits: prev.audits.map((a) =>
+        a.id === updatedAudit.id ? updatedAudit : a
+      ),
+    }));
+  };
+
+  const updateFinding = (updatedFinding: Finding) => {
+    if (!activeAudit) return;
+    updateAudit({
+      ...activeAudit,
+      findings: activeAudit.findings.map((f) =>
+        f.id === updatedFinding.id ? updatedFinding : f
+      ),
+    });
+  };
+
+  const handleSelectAudit = (auditId: string, tab: AuditTab = 'findings') => {
+    const target = state.audits.find((a) => a.id === auditId);
+    if (!target) return;
+    setSelectedAuditId(target.id);
+    setSelectedClientId(target.clientId);
+    setSelectedFindingId(target.findings[0]?.id || '');
+    setMainSection('audit');
+    setAuditTab(tab);
+  };
+
+  const handleSelectFindingFromPalette = (
+    auditId: string,
+    findingId: string
+  ) => {
+    const target = state.audits.find((a) => a.id === auditId);
+    if (!target) return;
+    setSelectedAuditId(target.id);
+    setSelectedClientId(target.clientId);
+    setFindingSearchQuery('');
+    setFindingSeverityFilter('ALL');
+    setFindingStatusFilter('ALL');
+    setGroupingMode('vulnerability');
+    setSelectedFindingId(findingId);
+    setMainSection('audit');
+    setAuditTab('findings');
+  };
+
+  const toggleFindingCheckbox = (findingId: string) => {
+    setSelectedFindingIds((prev) =>
+      prev.includes(findingId)
+        ? prev.filter((id) => id !== findingId)
+        : [...prev, findingId]
+    );
+  };
+
+  const toggleSelectAllFiltered = () => {
+    const filteredIds = filteredAuditFindings.map((f) => f.id);
+    const allSelected =
+      filteredIds.length > 0 &&
+      filteredIds.every((id) => selectedFindingIds.includes(id));
+    if (allSelected) {
+      setSelectedFindingIds((prev) =>
+        prev.filter((id) => !filteredIds.includes(id))
+      );
+    } else {
+      setSelectedFindingIds(Array.from(new Set([...selectedFindingIds, ...filteredIds])));
+    }
+  };
+
+  const handleBulkUpdateStatus = (status: FindingStatus) => {
+    if (!activeAudit || selectedFindingIds.length === 0) return;
+    const today = new Date().toISOString().slice(0, 10);
+    const count = selectedFindingIds.length;
+    updateAudit({
+      ...activeAudit,
+      findings: activeAudit.findings.map((f) =>
+        selectedFindingIds.includes(f.id)
+          ? {
+              ...f,
+              currentStatus: status,
+              closureDate: status === 'Closed' ? f.closureDate || today : f.closureDate,
+            }
+          : f
+      ),
+    });
+    setAiStatusBanner({
+      type: 'success',
+      message: `Updated lifecycle status to "${status}" across ${count} selected finding(s).`,
+    });
+  };
+
+  const handleBulkUpdateSeverity = (severity: SeverityLevel) => {
+    if (!activeAudit || selectedFindingIds.length === 0) return;
+    const count = selectedFindingIds.length;
+    updateAudit({
+      ...activeAudit,
+      findings: activeAudit.findings.map((f) =>
+        selectedFindingIds.includes(f.id) ? { ...f, severity } : f
+      ),
+    });
+    setAiStatusBanner({
+      type: 'success',
+      message: `Updated severity rating to "${severity}" across ${count} selected finding(s).`,
+    });
+  };
+
+  const handleBulkAssignOwner = () => {
+    if (!activeAudit || selectedFindingIds.length === 0 || !bulkOwnerInput.trim())
+      return;
+    const owner = bulkOwnerInput.trim();
+    const count = selectedFindingIds.length;
+    updateAudit({
+      ...activeAudit,
+      findings: activeAudit.findings.map((f) =>
+        selectedFindingIds.includes(f.id) ? { ...f, remediationOwner: owner } : f
+      ),
+    });
+    setBulkOwnerInput('');
+    setAiStatusBanner({
+      type: 'success',
+      message: `Assigned remediation owner "${owner}" to ${count} selected finding(s).`,
+    });
+  };
+
+  const handleBulkGenerateSelectedWithAI = async () => {
+    if (!activeAudit || selectedFindingIds.length === 0) return;
+    const targets = activeAudit.findings.filter((f) =>
+      selectedFindingIds.includes(f.id)
+    );
+    if (targets.length === 0) return;
+    setBatchAiRunning(true);
+    for (const f of targets) {
+      await handleGenerateFindingWithAI(f);
+    }
+    setBatchAiRunning(false);
+  };
+
+  const handleBulkDeleteSelected = () => {
+    if (!activeAudit || selectedFindingIds.length === 0) return;
+    const remaining = activeAudit.findings.filter(
+      (f) => !selectedFindingIds.includes(f.id)
+    );
+    if (remaining.length === 0) {
+      setAiStatusBanner({
+        type: 'error',
+        message: 'Cannot delete all findings from an engagement at once.',
+      });
+      return;
+    }
+    const deletedCount = activeAudit.findings.length - remaining.length;
+    updateAudit({
+      ...activeAudit,
+      findings: remaining,
+    });
+    setSelectedFindingIds([]);
+    setSelectedFindingId(remaining[0]?.id || '');
+    setAiStatusBanner({
+      type: 'info',
+      message: `Removed ${deletedCount} selected finding(s) from ${activeAudit.title}.`,
+    });
+  };
+
+  // Call Server-Side Gemini API (/api/ai/generate-finding)
+  const handleGenerateFindingWithAI = async (finding: Finding) => {
+    if (!activeAudit) return;
+    setAiGeneratingId(finding.id);
+    setAiStatusBanner({
+      type: 'info',
+      message: `Sending "${finding.title}" (${finding.pocs.length} PoC screenshot(s) + enabled compliance checkboxes) to Gemini AI...`,
+    });
+
+    try {
+      const response = await fetch('/api/ai/generate-finding', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          assessmentType: activeAudit.assessmentType,
+          assetName: finding.assetName,
+          vulnerabilityFolderName: finding.folderRawName || finding.title,
+          currentTitle: finding.title,
+          stepsToReproduce: finding.stepsToReproduce,
+          complianceSettings: activeAudit.complianceSettings,
+          pocImages: finding.pocs.map((p) => ({
+            filename: p.filename,
+            caption: p.caption,
+            dataUrl: p.dataUrl,
+          })),
+        }),
+      });
+
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        throw new Error(
+          data.error ||
+            'Gemini API request failed. Check your API key in Settings > Secrets.'
+        );
+      }
+
+      const aiResult = data.finding;
+      const validSeverity: SeverityLevel = [
+        'Critical',
+        'High',
+        'Medium',
+        'Low',
+        'Info',
+      ].includes(aiResult.severity)
+        ? aiResult.severity
+        : finding.severity;
+
+      const updatedPocs = finding.pocs.map((p, idx) => ({
+        ...p,
+        caption:
+          Array.isArray(aiResult.pocCaptions) && aiResult.pocCaptions[idx]
+            ? `PoC ${p.orderNumber} — ${aiResult.pocCaptions[idx]}`
+            : p.caption,
+      }));
+
+      const enriched: Finding = {
+        ...finding,
+        title: aiResult.title || finding.title,
+        severity: validSeverity,
+        cvssScore:
+          typeof aiResult.cvssScore === 'number'
+            ? Number(aiResult.cvssScore.toFixed(1))
+            : finding.cvssScore,
+        cvssVector: aiResult.cvssVector || finding.cvssVector,
+        description: aiResult.description || finding.description,
+        businessImpact: aiResult.businessImpact || finding.businessImpact,
+        stepsToReproduce: aiResult.stepsToReproduce || finding.stepsToReproduce,
+        remediation: aiResult.remediation || finding.remediation,
+        pocs: updatedPocs,
+        compliance: {
+          ...finding.compliance,
+          ...(aiResult.compliance || {}),
+        },
+      };
+
+      updateFinding(enriched);
+      setAiStatusBanner({
+        type: 'success',
+        message: `Gemini AI populated writeup, CVSS vector (${enriched.cvssScore.toFixed(
+          1
+        )} ${enriched.severity}), and checked compliance mappings for [${
+          enriched.findingCode
+        }].`,
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Failed to connect to Gemini AI service.';
+      setAiStatusBanner({
+        type: 'error',
+        message: msg,
+      });
+    } finally {
+      setAiGeneratingId(null);
+    }
+  };
+
+  const handleBatchGenerateAllFindingsWithAI = async () => {
+    if (!activeAudit || activeAudit.findings.length === 0) return;
+    setBatchAiRunning(true);
+    for (const f of activeAudit.findings) {
+      await handleGenerateFindingWithAI(f);
+    }
+    setBatchAiRunning(false);
+  };
+
+  const handleAddNewFinding = () => {
+    if (!activeAudit) return;
+    const prefix = activeAudit.title
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((w) => w.replace(/[^A-Za-z]/g, '').toUpperCase().slice(0, 4))
+      .join('-');
+    const nextNum = String(activeAudit.findings.length + 1).padStart(3, '0');
+    const defaultHost =
+      activeAudit.scopeAssets[0]?.identifier || 'target.application.local';
+
+    const created: Finding = {
+      id: `finding-${Date.now()}`,
+      findingCode: `${prefix || 'VAPT'}-${nextNum}`,
+      assetName: defaultHost,
+      affectedHosts: [
+        {
+          ipOrUrl: defaultHost,
+          portProtocol: '443/HTTPS',
+          status: 'Open',
+          evidenceNote: 'Initial observation',
+        },
+      ],
+      folderRawName: 'Broken_Authentication_Token_Leakage',
+      title: 'Improper Session Token Invalidations on Logout',
+      severity: 'Medium',
+      cvssVersion: '3.1',
+      cvssScore: 6.5,
+      cvssVector: 'CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N',
+      stage1Status: 'Open',
+      currentStatus: 'Open',
+      description:
+        'Server-side JWT bearer tokens remain active and usable until natural TTL expiration even after the user invokes `/api/auth/logout`.',
+      businessImpact:
+        'Allows replay of captured bearer tokens from shared workstations or browser caches.',
+      stepsToReproduce:
+        '1. Authenticate and copy Bearer token.\n2. Click Logout.\n3. Replay GET /api/profile with the token and observe 200 OK.',
+      remediation:
+        'Maintain a Redis token revocation blocklist or bind tokens to a server-side session state record revoked upon logout.',
+      pocs: [
+        {
+          id: `poc-${Date.now()}`,
+          orderNumber: 1,
+          filename: '1.png',
+          caption: 'PoC 1 — Post-logout JWT replay returning HTTP 200 OK',
+          dataUrl: makeTerminalSvgDataUrl(
+            'PoC 1 — Post-Logout Token Replay',
+            'GET /api/v1/profile (Token replayed 10 mins after /logout)',
+            ['HTTP/2 200 OK [VULNERABLE - TOKEN NOT REVOKED]'],
+            '#d97706'
+          ),
+        },
+      ],
+      compliance: {
+        owasp: 'A07:2021 - Identification and Authentication Failures',
+        cweId: 'CWE-613: Insufficient Session Expiration',
+      },
+      retestHistory: [],
+    };
+
+    const updated: Audit = {
+      ...activeAudit,
+      findings: [...activeAudit.findings, created],
+    };
+    updateAudit(updated);
+    setSelectedFindingId(created.id);
+  };
+
+  const handleCloneFinding = (finding: Finding) => {
+    if (!activeAudit) return;
+    const prefix = activeAudit.title
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((w) => w.replace(/[^A-Za-z]/g, '').toUpperCase().slice(0, 4))
+      .join('-');
+    const nextNum = String(activeAudit.findings.length + 1).padStart(3, '0');
+    const cloned: Finding = {
+      ...finding,
+      id: `finding-clone-${Date.now()}`,
+      findingCode: `${prefix || 'VAPT'}-${nextNum}`,
+      title: `${finding.title} (Copy)`,
+    };
+    updateAudit({
+      ...activeAudit,
+      findings: [...activeAudit.findings, cloned],
+    });
+    setSelectedFindingId(cloned.id);
+  };
+
+  const handleDeleteFinding = (findingId: string) => {
+    if (!activeAudit) return;
+    const remaining = activeAudit.findings.filter((f) => f.id !== findingId);
+    updateAudit({
+      ...activeAudit,
+      findings: remaining,
+    });
+    setSelectedFindingId(remaining[0]?.id || '');
+  };
+
+  const handleSaveFindingToLibrary = (finding: Finding) => {
+    if (!activeAudit) return;
+    const item: ReusableLibraryItem = {
+      id: `lib-${Date.now()}`,
+      title: finding.title,
+      category: activeAudit.assessmentType,
+      severity: finding.severity,
+      cvssVersion: finding.cvssVersion,
+      cvssScore: finding.cvssScore,
+      cvssVector: finding.cvssVector,
+      description: finding.description,
+      businessImpact: finding.businessImpact,
+      remediation: finding.remediation,
+      compliance: { ...finding.compliance },
+    };
+    setState((prev) => ({
+      ...prev,
+      library: [item, ...prev.library],
+    }));
+    setAiStatusBanner({
+      type: 'success',
+      message: `Saved "${finding.title}" to the Reusable Vulnerability Knowledge Base.`,
+    });
+  };
+
+  const handleCreateCustomLibraryItem = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newLibTitle.trim()) return;
+    const score =
+      newLibSeverity === 'Critical'
+        ? 9.1
+        : newLibSeverity === 'High'
+        ? 7.8
+        : newLibSeverity === 'Medium'
+        ? 5.4
+        : 3.1;
+    const created: ReusableLibraryItem = {
+      id: `lib-custom-${Date.now()}`,
+      title: newLibTitle.trim(),
+      category: newLibCategory,
+      severity: newLibSeverity,
+      cvssVersion: '3.1',
+      cvssScore: score,
+      cvssVector: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N',
+      description:
+        newLibDesc.trim() ||
+        'Standardized vulnerability description template.',
+      businessImpact:
+        newLibImpact.trim() ||
+        'Potential compromise of confidentiality, integrity, or availability.',
+      remediation:
+        newLibRemediation.trim() ||
+        'Enforce defense-in-depth validation and security controls.',
+      compliance: {
+        owasp: 'OWASP Top 10:2021',
+        cweId: 'CWE-200',
+      },
+    };
+    setState((prev) => ({
+      ...prev,
+      library: [created, ...prev.library],
+    }));
+    setShowNewLibraryModal(false);
+    setNewLibTitle('');
+    setNewLibDesc('');
+    setNewLibImpact('');
+    setNewLibRemediation('');
+  };
+
+  const handleInsertLibraryItemToAudit = (item: ReusableLibraryItem) => {
+    if (!activeAudit) return;
+    const nextNum = String(activeAudit.findings.length + 1).padStart(3, '0');
+    const host =
+      activeAudit.scopeAssets[0]?.identifier || 'target.application.local';
+    const created: Finding = {
+      id: `finding-lib-${Date.now()}`,
+      findingCode: `LIB-${nextNum}`,
+      assetName: host,
+      affectedHosts: [{ ipOrUrl: host, status: 'Open' }],
+      title: item.title,
+      severity: item.severity,
+      cvssVersion: item.cvssVersion,
+      cvssScore: item.cvssScore,
+      cvssVector: item.cvssVector,
+      stage1Status: 'Open',
+      currentStatus: 'Open',
+      description: item.description,
+      businessImpact: item.businessImpact,
+      stepsToReproduce: `1. Target ${host}.\n2. Verify ${item.title}.`,
+      remediation: item.remediation,
+      pocs: [],
+      compliance: { ...item.compliance },
+      retestHistory: [],
+    };
+    updateAudit({
+      ...activeAudit,
+      findings: [...activeAudit.findings, created],
+    });
+    setSelectedFindingId(created.id);
+    setMainSection('audit');
+    setAuditTab('findings');
+  };
+
+  const handleBulkAddScopeAssets = () => {
+    if (!activeAudit || !bulkScopeText.trim()) return;
+    const lines = bulkScopeText
+      .split(/[\r\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const added: ScopeAsset[] = lines.map((identifier, idx) => ({
+      id: `scope-${Date.now()}-${idx}`,
+      identifier,
+      hostname: identifier.replace(/^https?:\/\//, '').split('/')[0],
+      assetType: identifier.startsWith('http')
+        ? 'Web URL'
+        : /^\d+\.\d+\.\d+\.\d+/.test(identifier)
+        ? 'IP / Host'
+        : 'Mobile Package',
+      environment: 'Production',
+      criticality: 'High',
+      osOrTechStack: 'Discovered Target',
+    }));
+
+    updateAudit({
+      ...activeAudit,
+      scopeAssets: [...activeAudit.scopeAssets, ...added],
+    });
+    setBulkScopeText('');
+  };
+
+  const handleCreateNewAudit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newAuditTitle.trim()) return;
+    const today = new Date().toISOString().slice(0, 10);
+    const created: Audit = {
+      id: `audit-${Date.now()}`,
+      clientId: newAuditClientId,
+      title: newAuditTitle.trim(),
+      assessmentType: newAuditType,
+      stage: 'Stage 1',
+      currentIteration: 0,
+      stage1Locked: false,
+      reportVersion: 'v1.0-DRAFT',
+      startDate: today,
+      leadAuditor: 'Ankit Srivastva, OSCP',
+      reviewerName: 'Vikramaditya Rao, CISSP',
+      methodologySummary: `${newAuditType} assessment aligned with OWASP, CWE, and CVSS v3.1/v4.0 standards.`,
+      executiveSummaryText: `Stage 1 baseline security assessment for ${newAuditTitle.trim()}.`,
+      complianceSettings: {
+        cvss: true,
+        owasp: true,
+        cweMitre: true,
+        certIn: false,
+        iso27001: false,
+        pciDss: false,
+        nist80053: false,
+        soc2: false,
+      },
+      scopeAssets: [],
+      findings: [],
+      iterations: [],
+    };
+
+    setState((prev) => ({
+      ...prev,
+      audits: [created, ...prev.audits],
+    }));
+    setSelectedAuditId(created.id);
+    setSelectedClientId(created.clientId);
+    setShowNewAuditModal(false);
+    setNewAuditTitle('');
+    setMainSection('audit');
+    setAuditTab('findings');
+  };
+
+  const handleCreateNewClient = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newClientName.trim()) return;
+    const slug = newClientName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-');
+    const created = {
+      id: `client-${Date.now()}`,
+      name: newClientName.trim(),
+      industry: newClientIndustry.trim() || 'Enterprise Technology',
+      primaryContactName: newClientContact.trim() || 'CISO Office',
+      primaryContactEmail: `security@${slug}.com`,
+      portalToken: `${slug}-vapt-2026`,
+      portalPin: '7291',
+      headquarters: 'Mumbai, India',
+    };
+    setState((prev) => ({
+      ...prev,
+      clients: [...prev.clients, created],
+    }));
+    setSelectedClientId(created.id);
+    setShowNewClientModal(false);
+    setNewClientName('');
+  };
+
+  const handleExportJsonBackup = () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `aegis_vapt_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportJsonBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || '{}'));
+        if (parsed.clients && parsed.audits) {
+          setState(parsed);
+          setSelectedClientId(parsed.clients[0]?.id || '');
+          setSelectedAuditId(parsed.audits[0]?.id || '');
+        }
+      } catch (err) {
+        console.error('Invalid JSON backup:', err);
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  // If in Client Portal Preview mode, render ClientPortalView
+  if (clientPortalMode && activeClient) {
+    const clientAudits = state.audits.filter(
+      (a) => a.clientId === activeClient.id
+    );
+    return (
+      <ClientPortalView
+        client={activeClient}
+        clients={state.clients}
+        clientAudits={clientAudits}
+        branding={state.branding}
+        onSelectClient={(cId) => {
+          setSelectedClientId(cId);
+          const firstAud = state.audits.find((a) => a.clientId === cId);
+          if (firstAud) setSelectedAuditId(firstAud.id);
+        }}
+        onSubmitRetestRequest={(audId, findId, payload) => {
+          const targetAudit = state.audits.find((a) => a.id === audId);
+          if (!targetAudit) return;
+          const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+          const updatedFindings = targetAudit.findings.map((f) =>
+            f.id === findId
+              ? {
+                  ...f,
+                  clientRetestRequest: {
+                    requestedAt: nowStr,
+                    requestedBy: payload.requestedBy,
+                    fixNotes: payload.fixNotes,
+                    patchVersionOrCommit: payload.patchVersionOrCommit,
+                    pending: true,
+                  },
+                }
+              : f
+          );
+          updateAudit({
+            ...targetAudit,
+            findings: updatedFindings,
+          });
+        }}
+        onExitPortal={() => setClientPortalMode(false)}
+      />
+    );
+  }
+
+  const auditReadiness = activeAudit
+    ? computeClosureReadiness(
+        activeAudit.findings,
+        activeAudit.riskAcceptedOverride
+      )
+    : null;
+
+  const assetGroups = activeAudit
+    ? groupFindingsByAsset(activeAudit.findings)
+    : [];
+
+  return (
+    <div className="min-h-screen bg-slate-100/70 text-slate-900 flex">
+      {/* =====================================================================
+          ENTERPRISE SIDEBAR MENU (Desktop w-72 + Mobile Slide-Over Drawer)
+          ===================================================================== */}
+      <EnterpriseSidebar
+        clients={state.clients}
+        audits={state.audits}
+        branding={state.branding}
+        activeClient={activeClient}
+        activeAudit={activeAudit}
+        mainSection={mainSection}
+        auditTab={auditTab}
+        libraryCount={state.library.length}
+        mobileOpen={mobileSidebarOpen}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
+        onSelectSection={(sec) => setMainSection(sec)}
+        onSelectAudit={(audId, tab) => handleSelectAudit(audId, tab || 'findings')}
+        onSelectAuditTab={(tab) => {
+          setMainSection('audit');
+          setAuditTab(tab);
+        }}
+        onOpenNewClientModal={() => setShowNewClientModal(true)}
+        onOpenNewAuditModal={(cId) => {
+          if (cId) setNewAuditClientId(cId);
+          setShowNewAuditModal(true);
+        }}
+        onOpenClientPortal={(cId) => {
+          setSelectedClientId(cId);
+          const firstAud = state.audits.find((a) => a.clientId === cId);
+          if (firstAud) setSelectedAuditId(firstAud.id);
+          setClientPortalMode(true);
+        }}
+        onExportJson={handleExportJsonBackup}
+        onImportJson={handleImportJsonBackup}
+        onResetSeedData={() => {
+          localStorage.removeItem(STORAGE_KEY);
+          setState(INITIAL_VAPT_STATE);
+          setSelectedClientId(INITIAL_VAPT_STATE.clients[0].id);
+          setSelectedAuditId(INITIAL_VAPT_STATE.audits[0].id);
+        }}
+      />
+
+      {/* =====================================================================
+          RIGHT WORKSPACE VIEWPORT (Contextual Top Bar + Main Content Canvas)
+          ===================================================================== */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Enterprise Contextual Top Header Bar */}
+        <header className="sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 sm:px-6 py-3.5 no-print">
+          {/* Left Zone: Mobile Hamburger + Contextual Breadcrumb Trail */}
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              aria-label="Open sidebar navigation"
+              className="rounded-lg border border-slate-200 p-2 text-slate-700 hover:bg-slate-100 lg:hidden shrink-0"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+
+            <nav
+              aria-label="Breadcrumb"
+              className="flex items-center gap-1.5 text-xs font-medium text-slate-500 truncate"
+            >
+              <button
+                type="button"
+                onClick={() => setMainSection('portfolio')}
+                className="hover:text-slate-900 transition-colors whitespace-nowrap"
+              >
+                Portfolio
+              </button>
+
+              {mainSection === 'portfolio' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <span className="font-semibold text-slate-900 truncate">
+                    Executive Command Center
+                  </span>
+                </>
+              )}
+
+              {mainSection === 'audit' && activeClient && activeAudit && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <span className="hidden sm:inline text-slate-600 truncate max-w-[160px]">
+                    {activeClient.name}
+                  </span>
+                  <ChevronRight className="hidden sm:inline h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <button
+                    type="button"
+                    onClick={() => setAuditTab('findings')}
+                    className="font-semibold text-slate-900 hover:underline truncate max-w-[220px]"
+                  >
+                    {activeAudit.title}
+                  </button>
+                  <ChevronRight className="hidden md:inline h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <span className="hidden md:inline text-sky-700 font-semibold whitespace-nowrap">
+                    {AUDIT_TAB_LABELS[auditTab]}
+                  </span>
+                </>
+              )}
+
+              {mainSection === 'library' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <span className="font-semibold text-slate-900 truncate">
+                    Vulnerability Knowledge Base
+                  </span>
+                </>
+              )}
+
+              {mainSection === 'branding' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <span className="font-semibold text-slate-900 truncate">
+                    Report Branding & Governance
+                  </span>
+                </>
+              )}
+            </nav>
+          </div>
+
+          {/* Right Zone: Command Palette Trigger, Quick Audit Switcher & Primary CTA */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              aria-label="Open Command Palette (Ctrl+K)"
+              className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-600 hover:border-slate-300 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Command className="h-3.5 w-3.5 text-slate-400" />
+              <span className="hidden sm:inline">Quick Jump</span>
+              <kbd className="font-mono text-[10px] text-slate-500">Ctrl+K</kbd>
+            </button>
+
+            <select
+              value={activeAudit?.id || ''}
+              onChange={(e) => handleSelectAudit(e.target.value, auditTab)}
+              aria-label="Quick switch active VAPT engagement"
+              className="hidden md:block rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:border-slate-300 max-w-[240px] truncate"
+            >
+              {state.clients.map((c) => (
+                <optgroup key={c.id} label={c.name}>
+                  {state.audits
+                    .filter((a) => a.clientId === c.id)
+                    .map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.title} ({a.stage})
+                      </option>
+                    ))}
+                </optgroup>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={() => setClientPortalMode(true)}
+              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <ExternalLink className="h-3.5 w-3.5 text-sky-400" />
+              Preview as Client
+            </button>
+          </div>
+        </header>
+
+        {/* Main Scrollable Content Canvas */}
+        <main className="flex-1 p-5 sm:p-8 max-w-[1400px] w-full mx-auto space-y-6">
+          {/* =================================================================
+              SECTION 1: PORTFOLIO COMMAND CENTER
+              ================================================================= */}
+          {mainSection === 'portfolio' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h1 className="text-2xl font-bold text-slate-900">
+                    VAPT Portfolio Command Center
+                  </h1>
+                  <p className="text-sm text-slate-600 mt-0.5">
+                    Enterprise offensive security governance across Web, Mobile, API, Cloud, Source Code, and 200+ Asset Network Infrastructure engagements.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowNewClientModal(true)}
+                    className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    + New Client Organization
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewAuditModal(true)}
+                    className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    + New VAPT Engagement
+                  </button>
+                </div>
+              </div>
+
+              {/* Portfolio KPI Strip (Tabular Numerals) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                  <div className="text-xs font-medium text-slate-500">
+                    Active Clients
+                  </div>
+                  <div className="mt-2 text-3xl font-bold font-mono tabular-nums text-slate-900">
+                    {totalActiveClients}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">
+                    {state.audits.length} concurrent audits tracked
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                  <div className="text-xs font-medium text-slate-500">
+                    Stage 1 vs. Stage 2 Retesting
+                  </div>
+                  <div className="mt-2 text-3xl font-bold font-mono tabular-nums text-slate-900">
+                    {stage1AuditsCount} / {stage2AuditsCount}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">
+                    Stage 1 Baseline · Stage 2 Retest Loop
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                  <div className="text-xs font-medium text-slate-500">
+                    Open Critical / High Findings
+                  </div>
+                  <div className="mt-2 text-3xl font-bold font-mono tabular-nums text-red-700">
+                    {openCritHighCount}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">
+                    Across all active client scopes
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                  <div className="text-xs font-medium text-slate-500">
+                    Pending Client Retest Requests
+                  </div>
+                  <div className="mt-2 text-3xl font-bold font-mono tabular-nums text-sky-700">
+                    {pendingRetestRequestsCount}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">
+                    Submitted via Client Portal
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-5">
+                  <div className="text-xs font-medium text-slate-500">
+                    Audits Ready for Closure
+                  </div>
+                  <div className="mt-2 text-3xl font-bold font-mono tabular-nums text-emerald-700">
+                    {auditsReadyForClosureCount}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500">
+                    100% remediated & certified
+                  </div>
+                </div>
+              </div>
+
+              {/* Executive Visual Analytics Charts (Burndown, Compliance Heatmap, MTTR Velocity) */}
+              <AnalyticsDashboard
+                audits={state.audits}
+                mode="portfolio"
+                title="Portfolio Executive Visual Analytics"
+              />
+
+              {/* Enterprise Portfolio Risk Posture & Filter Bar */}
+              <div className="rounded-xl border border-slate-200 bg-white p-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-6">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-500">
+                      Portfolio Severity Breakdown ({allFindings.length} Total Findings)
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums">
+                      <span className={`font-bold ${SEVERITY_TEXT_CLASS.Critical}`}>
+                        {globalSevCounts.Critical} Critical
+                      </span>
+                      <span>·</span>
+                      <span className={`font-bold ${SEVERITY_TEXT_CLASS.High}`}>
+                        {globalSevCounts.High} High
+                      </span>
+                      <span>·</span>
+                      <span className={`font-bold ${SEVERITY_TEXT_CLASS.Medium}`}>
+                        {globalSevCounts.Medium} Medium
+                      </span>
+                      <span>·</span>
+                      <span className={`font-bold ${SEVERITY_TEXT_CLASS.Low}`}>
+                        {globalSevCounts.Low} Low
+                      </span>
+                      <span>·</span>
+                      <span className={`font-bold ${SEVERITY_TEXT_CLASS.Info}`}>
+                        {globalSevCounts.Info} Info
+                      </span>
+                      <span>·</span>
+                      <span className="font-bold text-slate-800">
+                        {globalClosedCount}/{allFindings.length} Verified Closed
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                    <input
+                      type="text"
+                      value={portfolioSearch}
+                      onChange={(e) => setPortfolioSearch(e.target.value)}
+                      placeholder="Search engagements or clients..."
+                      aria-label="Search portfolio engagements"
+                      className="rounded-lg border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 w-56"
+                    />
+                  </div>
+                  <select
+                    value={portfolioStageFilter}
+                    onChange={(e) => setPortfolioStageFilter(e.target.value)}
+                    aria-label="Filter engagements by lifecycle stage"
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800"
+                  >
+                    <option value="ALL">All Lifecycle Stages</option>
+                    <option value="Stage 1">Stage 1 (Baseline)</option>
+                    <option value="Stage 2">Stage 2 (Retesting Loop)</option>
+                    <option value="Closed">100% Closed</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Client -> Multi-Audit Portfolio Matrices */}
+              <div className="space-y-6">
+                {state.clients.map((client) => {
+                  const clientAudits = state.audits.filter((a) => {
+                    if (a.clientId !== client.id) return false;
+                    if (
+                      portfolioStageFilter !== 'ALL' &&
+                      a.stage !== portfolioStageFilter
+                    ) {
+                      return false;
+                    }
+                    if (portfolioSearch.trim()) {
+                      const q = portfolioSearch.toLowerCase();
+                      return (
+                        a.title.toLowerCase().includes(q) ||
+                        client.name.toLowerCase().includes(q) ||
+                        a.assessmentType.toLowerCase().includes(q)
+                      );
+                    }
+                    return true;
+                  });
+
+                  if (clientAudits.length === 0) return null;
+
+                  return (
+                    <div
+                      key={client.id}
+                      className="rounded-xl border border-slate-200 bg-white overflow-hidden"
+                    >
+                      <div className="border-b border-slate-200 bg-slate-50 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+                        <div>
+                          <div className="text-xs text-slate-500">
+                            {client.industry} · {client.headquarters} · Primary Contact:{' '}
+                            {client.primaryContactName}
+                          </div>
+                          <h2 className="text-lg font-bold text-slate-900">
+                            {client.name} ({clientAudits.length} Concurrent{' '}
+                            {clientAudits.length === 1 ? 'Audit' : 'Audits'})
+                          </h2>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedClientId(client.id);
+                              if (clientAudits[0]) {
+                                setSelectedAuditId(clientAudits[0].id);
+                              }
+                              setClientPortalMode(true);
+                            }}
+                            className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5 text-sky-600" />
+                            Open {client.name} Portal (/portal/{client.portalToken})
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500 bg-slate-50/50">
+                              <th className="py-3 px-6">Engagement Title</th>
+                              <th className="py-3 px-4">Assessment Type</th>
+                              <th className="py-3 px-4">Lifecycle Stage</th>
+                              <th className="py-3 px-4 text-right">Scope Assets</th>
+                              <th className="py-3 px-4 text-right">
+                                Findings (Crit/High/Med)
+                              </th>
+                              <th className="py-3 px-4 text-right">
+                                Closure Progress
+                              </th>
+                              <th className="py-3 px-6 text-right">
+                                Enterprise Actions
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 text-xs">
+                            {clientAudits.map((aud) => {
+                              const readiness = computeClosureReadiness(
+                                aud.findings,
+                                aud.riskAcceptedOverride
+                              );
+                              const crit = aud.findings.filter(
+                                (f) => f.severity === 'Critical'
+                              ).length;
+                              const high = aud.findings.filter(
+                                (f) => f.severity === 'High'
+                              ).length;
+                              const med = aud.findings.filter(
+                                (f) => f.severity === 'Medium'
+                              ).length;
+
+                              return (
+                                <tr
+                                  key={aud.id}
+                                  className="hover:bg-slate-50/80 transition-colors"
+                                >
+                                  <td className="py-3.5 px-6 font-semibold text-slate-900">
+                                    {aud.title}
+                                    {aud.findings.some(
+                                      (f) => f.clientRetestRequest?.pending
+                                    ) && (
+                                      <span className="ml-2 text-[11px] font-normal text-sky-700">
+                                        · Retest Request Waiting
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-3.5 px-4 text-slate-600">
+                                    {aud.assessmentType}
+                                  </td>
+                                  <td className="py-3.5 px-4 font-mono text-slate-800">
+                                    {aud.stage === 'Stage 2'
+                                      ? `Stage 2 — Retest #${aud.currentIteration}`
+                                      : aud.stage}
+                                  </td>
+                                  <td className="py-3.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                                    {aud.scopeAssets.length}
+                                  </td>
+                                  <td className="py-3.5 px-4 text-right font-mono tabular-nums">
+                                    <span className={`${SEVERITY_TEXT_CLASS.Critical} font-bold`}>
+                                      {crit}C
+                                    </span>{' '}
+                                    /{' '}
+                                    <span className={`${SEVERITY_TEXT_CLASS.High} font-bold`}>
+                                      {high}H
+                                    </span>{' '}
+                                    /{' '}
+                                    <span className={`${SEVERITY_TEXT_CLASS.Medium} font-bold`}>
+                                      {med}M
+                                    </span>
+                                  </td>
+                                  <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold">
+                                    {readiness.closedCount} / {readiness.total} (
+                                    {readiness.percentage}%)
+                                  </td>
+                                  <td className="py-3.5 px-6 text-right">
+                                    <div className="flex items-center justify-end gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleSelectAudit(aud.id, 'findings')
+                                        }
+                                        className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                                      >
+                                        Open Workbench
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleSelectAudit(aud.id, 'retesting')
+                                        }
+                                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                      >
+                                        Retest
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          generateWordReportDocx(
+                                            aud,
+                                            client,
+                                            state.branding,
+                                            readiness.isReadyForClosure
+                                              ? 'closure'
+                                              : 'formal'
+                                          )
+                                        }
+                                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                      >
+                                        .DOCX
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          generateExcelTrackerXlsx(
+                                            aud,
+                                            client,
+                                            state.branding
+                                          )
+                                        }
+                                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                      >
+                                        .XLSX
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* =================================================================
+              SECTION 2: ACTIVE AUDIT WORKSPACE
+              ================================================================= */}
+          {mainSection === 'audit' && activeAudit && activeClient && (
+            <div className="space-y-6">
+              {/* Audit Contextual Header */}
+              <div className="rounded-xl border border-slate-200 bg-white p-6">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                      <span className="font-semibold text-slate-800">
+                        {activeClient.name}
+                      </span>
+                      <span>·</span>
+                      <span>{activeAudit.assessmentType}</span>
+                      <span>·</span>
+                      <span className="font-mono font-semibold text-sky-700">
+                        {activeAudit.stage === 'Stage 2'
+                          ? `Stage 2 — Retest Iteration #${activeAudit.currentIteration}`
+                          : activeAudit.stage}
+                      </span>
+                      <span>·</span>
+                      <span className="font-mono">
+                        {activeAudit.scopeAssets.length} Scope Assets
+                      </span>
+                      <span>·</span>
+                      <span className="font-mono font-semibold text-emerald-700">
+                        {auditReadiness?.closedCount}/{auditReadiness?.total}{' '}
+                        Closed ({auditReadiness?.percentage}%)
+                      </span>
+                    </div>
+                    <h1 className="text-2xl font-bold text-slate-900">
+                      {activeAudit.title}
+                    </h1>
+                  </div>
+
+                  {/* Quick Deliverable Export & Audit Analytics Buttons */}
+                  <div className="flex flex-wrap items-center gap-2 no-print">
+                    <button
+                      type="button"
+                      onClick={() => setShowAuditAnalytics((prev) => !prev)}
+                      className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                        showAuditAnalytics
+                          ? 'border-sky-600 bg-sky-50 text-sky-800'
+                          : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+                      }`}
+                    >
+                      <BarChart3 className="h-3.5 w-3.5 text-sky-600" />
+                      {showAuditAnalytics ? 'Hide Analytics' : 'Audit Analytics'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        generateWordReportDocx(
+                          activeAudit,
+                          activeClient,
+                          state.branding,
+                          'draft'
+                        )
+                      }
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                    >
+                      <FileText className="h-3.5 w-3.5 text-amber-600" />
+                      Draft .DOCX
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        generateWordReportDocx(
+                          activeAudit,
+                          activeClient,
+                          state.branding,
+                          'formal'
+                        )
+                      }
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                    >
+                      <FileText className="h-3.5 w-3.5 text-sky-600" />
+                      Formal Report .DOCX
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!auditReadiness?.isReadyForClosure}
+                      onClick={() =>
+                        generateWordReportDocx(
+                          activeAudit,
+                          activeClient,
+                          state.branding,
+                          'closure'
+                        )
+                      }
+                      className="flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 whitespace-nowrap"
+                    >
+                      <Award className="h-3.5 w-3.5" />
+                      Closure Report .DOCX
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        generateExcelTrackerXlsx(
+                          activeAudit,
+                          activeClient,
+                          state.branding
+                        )
+                      }
+                      className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-400" />
+                      Excel Tracker .XLSX
+                    </button>
+                  </div>
+                </div>
+
+                {/* Audit Navigation Tabs */}
+                <div className="mt-6 flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 no-print">
+                  <button
+                    type="button"
+                    onClick={() => setAuditTab('findings')}
+                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      auditTab === 'findings'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Shield className="h-3.5 w-3.5" />
+                    Findings & AI Writeup ({activeAudit.findings.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAuditTab('importer')}
+                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      auditTab === 'importer'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" />
+                    PoC Folder / ZIP Importer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAuditTab('retesting')}
+                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      auditTab === 'retesting'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Stage 2 Retesting Loop (Iter #{activeAudit.currentIteration})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAuditTab('scope')}
+                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      auditTab === 'scope'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <Server className="h-3.5 w-3.5" />
+                    Scope & Asset Inventory ({activeAudit.scopeAssets.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAuditTab('compliance')}
+                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      auditTab === 'compliance'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <CheckSquare className="h-3.5 w-3.5" />
+                    Scoring & Compliance Checkboxes
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAuditTab('deliverables')}
+                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      auditTab === 'deliverables'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    3 Word Templates & Excel Engine
+                  </button>
+                </div>
+              </div>
+
+              {showAuditAnalytics && (
+                <AnalyticsDashboard
+                  audits={[activeAudit]}
+                  mode="audit"
+                  title={`${activeAudit.title} Analytics`}
+                />
+              )}
+
+              {aiStatusBanner && (
+                <div
+                  className={`rounded-xl border px-4 py-3 text-xs font-medium flex items-center justify-between gap-4 ${
+                    aiStatusBanner.type === 'error'
+                      ? 'border-red-200 bg-red-50 text-red-900'
+                      : aiStatusBanner.type === 'success'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                      : 'border-sky-200 bg-sky-50 text-sky-950'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    {aiStatusBanner.type === 'error' ? (
+                      <AlertCircle className="h-4 w-4 text-red-600 shrink-0" />
+                    ) : (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                    )}
+                    <span>{aiStatusBanner.message}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAiStatusBanner(null)}
+                    className="text-xs font-semibold underline"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {/* =============================================================
+                  TAB 1: FINDINGS & AI WRITEUP WORKBENCH
+                  ============================================================= */}
+              {auditTab === 'findings' && (
+                <div className="space-y-6">
+                  {/* View Mode Switcher: Group by Vulnerability vs Group by Asset/IP */}
+                  <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-slate-600">
+                        Findings View Mode:
+                      </span>
+                      <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+                        <button
+                          type="button"
+                          onClick={() => setGroupingMode('vulnerability')}
+                          className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                            groupingMode === 'vulnerability'
+                              ? 'bg-white text-slate-900 shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <Layers className="h-3.5 w-3.5" />
+                          Group by Vulnerability (Affected Hosts Table)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setGroupingMode('asset')}
+                          className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                            groupingMode === 'asset'
+                              ? 'bg-white text-slate-900 shadow-2xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          <Server className="h-3.5 w-3.5" />
+                          Group by Asset / IP ({assetGroups.length} Unique Hosts)
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleAddNewFinding}
+                        className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Add Manual Finding
+                      </button>
+                      <button
+                        type="button"
+                        disabled={batchAiRunning}
+                        onClick={handleBatchGenerateAllFindingsWithAI}
+                        className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                        {batchAiRunning
+                          ? 'Batch Generating Writeups...'
+                          : 'Generate All Draft Findings with AI'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {groupingMode === 'asset' ? (
+                    /* GROUP BY ASSET / IP VIEW (Essential for 200+ Asset Network Scans) */
+                    <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                      <div className="border-b border-slate-200 bg-slate-50 px-6 py-4 flex items-center justify-between">
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900">
+                            Host-Centric Vulnerability Matrix ({assetGroups.length}{' '}
+                            Affected Hosts / IPs)
+                          </h3>
+                          <p className="text-xs text-slate-600">
+                            Pivoted by IP / Hostname so network and infrastructure teams can remediate all findings per target server.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto max-h-[620px]">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                              <th className="py-3 px-6">
+                                Target Asset / IP Address
+                              </th>
+                              <th className="py-3 px-4">Hostname / FQDN</th>
+                              <th className="py-3 px-4 text-right">
+                                Vuln Count
+                              </th>
+                              <th className="py-3 px-6">
+                                Mapped Vulnerabilities on Host
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 text-xs">
+                            {assetGroups.map((grp) => (
+                              <tr
+                                key={grp.assetIdentifier}
+                                className="hover:bg-slate-50"
+                              >
+                                <td className="py-3 px-6 font-mono font-bold text-slate-900">
+                                  {grp.assetIdentifier}
+                                </td>
+                                <td className="py-3 px-4 font-mono text-slate-600">
+                                  {grp.hostname || '—'}
+                                </td>
+                                <td className="py-3 px-4 text-right font-mono tabular-nums font-bold text-slate-900">
+                                  {grp.findings.length}
+                                </td>
+                                <td className="py-3 px-6">
+                                  <div className="flex flex-wrap gap-2">
+                                    {grp.findings.map((gf, idx) => (
+                                      <button
+                                        key={`${gf.findingId}-${idx}`}
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedFindingId(gf.findingId);
+                                          setGroupingMode('vulnerability');
+                                        }}
+                                        className="rounded border border-slate-200 bg-slate-50 px-2.5 py-1 text-left hover:border-slate-400"
+                                      >
+                                        <span className="font-mono font-bold text-slate-900">
+                                          {gf.findingCode}
+                                        </span>{' '}
+                                        ·{' '}
+                                        <span
+                                          className={`font-semibold ${SEVERITY_TEXT_CLASS[gf.severity]}`}
+                                        >
+                                          {gf.severity}
+                                        </span>{' '}
+                                        · {gf.title}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ) : (
+                    /* GROUP BY VULNERABILITY SPLIT EDITOR */
+                    <div className="space-y-4">
+                      {/* Bulk Finding Operations Bar (visible when 1+ findings checked) */}
+                      {selectedFindingIds.length > 0 && (
+                        <div className="rounded-xl border border-sky-200 bg-sky-50/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+                            <span className="font-mono text-sky-800 tabular-nums">
+                              {selectedFindingIds.length} selected
+                            </span>
+                            <span className="text-slate-400">·</span>
+                            <span className="font-medium text-slate-700">
+                              Bulk Operations
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <select
+                              defaultValue=""
+                              aria-label="Bulk update finding status"
+                              onChange={(e) => {
+                                if (e.target.value) {
+                                  handleBulkUpdateStatus(
+                                    e.target.value as FindingStatus
+                                  );
+                                  e.target.value = '';
+                                }
+                              }}
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800"
+                            >
+                              <option value="" disabled>
+                                Set Status...
+                              </option>
+                              <option value="Open">Open</option>
+                              <option value="Partially Fixed">
+                                Partially Fixed
+                              </option>
+                              <option value="Closed">Closed</option>
+                              <option value="Reopened">Reopened</option>
+                              <option value="Risk Accepted">
+                                Risk Accepted
+                              </option>
+                            </select>
+
+                            <select
+                              defaultValue=""
+                              aria-label="Bulk update finding severity"
+                              onChange={(e) => {
+                                if (e.target.value) {
+                                  handleBulkUpdateSeverity(
+                                    e.target.value as SeverityLevel
+                                  );
+                                  e.target.value = '';
+                                }
+                              }}
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800"
+                            >
+                              <option value="" disabled>
+                                Set Severity...
+                              </option>
+                              <option value="Critical">Critical</option>
+                              <option value="High">High</option>
+                              <option value="Medium">Medium</option>
+                              <option value="Low">Low</option>
+                              <option value="Info">Info</option>
+                            </select>
+
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="text"
+                                value={bulkOwnerInput}
+                                onChange={(e) =>
+                                  setBulkOwnerInput(e.target.value)
+                                }
+                                placeholder="Assign owner (e.g. AppSec Team)"
+                                aria-label="Bulk remediation owner"
+                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 w-44"
+                              />
+                              <button
+                                type="button"
+                                onClick={handleBulkAssignOwner}
+                                disabled={!bulkOwnerInput.trim()}
+                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap"
+                              >
+                                Assign
+                              </button>
+                            </div>
+
+                            <button
+                              type="button"
+                              disabled={batchAiRunning}
+                              onClick={handleBulkGenerateSelectedWithAI}
+                              className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                              AI Writeup ({selectedFindingIds.length})
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={handleBulkDeleteSelected}
+                              className="rounded-lg border border-red-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap"
+                            >
+                              Delete
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setSelectedFindingIds([])}
+                              className="text-xs font-semibold text-slate-600 hover:text-slate-900 px-1.5"
+                            >
+                              Clear
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                        {/* Left Vulnerability Queue with Bulk Select, Filters & J/K Navigation */}
+                        <div className="lg:col-span-4 rounded-xl border border-slate-200 bg-white overflow-hidden">
+                          <div className="border-b border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="flex items-center gap-2 cursor-pointer text-xs font-bold uppercase tracking-wider text-slate-700">
+                                <input
+                                  type="checkbox"
+                                  checked={
+                                    filteredAuditFindings.length > 0 &&
+                                    filteredAuditFindings.every((f) =>
+                                      selectedFindingIds.includes(f.id)
+                                    )
+                                  }
+                                  onChange={toggleSelectAllFiltered}
+                                  aria-label="Select all filtered findings"
+                                  className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                                />
+                                <span>
+                                  Queue ({filteredAuditFindings.length} /{' '}
+                                  {activeAudit.findings.length})
+                                </span>
+                              </label>
+                              <span
+                                className="font-mono text-[10px] text-slate-500"
+                                title="Press J for next finding, K for previous finding"
+                              >
+                                J / K step
+                              </span>
+                            </div>
+
+                            <div className="relative">
+                              <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                              <input
+                                type="text"
+                                value={findingSearchQuery}
+                                onChange={(e) =>
+                                  setFindingSearchQuery(e.target.value)
+                                }
+                                placeholder="Search ID, title, or host..."
+                                aria-label="Filter findings in audit"
+                                className="w-full rounded-lg border border-slate-300 bg-white pl-8 pr-2.5 py-1 text-xs text-slate-900"
+                              />
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <select
+                                value={findingSeverityFilter}
+                                onChange={(e) =>
+                                  setFindingSeverityFilter(e.target.value)
+                                }
+                                aria-label="Filter findings by severity"
+                                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+                              >
+                                <option value="ALL">All Severities</option>
+                                <option value="Critical">Critical</option>
+                                <option value="High">High</option>
+                                <option value="Medium">Medium</option>
+                                <option value="Low">Low</option>
+                                <option value="Info">Info</option>
+                              </select>
+                              <select
+                                value={findingStatusFilter}
+                                onChange={(e) =>
+                                  setFindingStatusFilter(e.target.value)
+                                }
+                                aria-label="Filter findings by status"
+                                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+                              >
+                                <option value="ALL">All Statuses</option>
+                                <option value="Open">Open</option>
+                                <option value="Partially Fixed">
+                                  Partially Fixed
+                                </option>
+                                <option value="Closed">Closed</option>
+                                <option value="Risk Accepted">
+                                  Risk Accepted
+                                </option>
+                              </select>
+                            </div>
+                          </div>
+
+                          <div className="divide-y divide-slate-200 max-h-[750px] overflow-y-auto">
+                            {filteredAuditFindings.length === 0 ? (
+                              <div className="p-6 text-center text-xs text-slate-500">
+                                No findings match your active filter criteria.
+                              </div>
+                            ) : (
+                              filteredAuditFindings.map((f) => {
+                                const isSelected = activeFinding?.id === f.id;
+                                const isChecked = selectedFindingIds.includes(
+                                  f.id
+                                );
+                                return (
+                                  <div
+                                    key={f.id}
+                                    className={`flex items-start gap-2.5 p-3.5 transition-colors ${
+                                      isSelected
+                                        ? 'bg-sky-50/90'
+                                        : 'hover:bg-slate-50'
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      onChange={() =>
+                                        toggleFindingCheckbox(f.id)
+                                      }
+                                      aria-label={`Select finding ${f.findingCode}`}
+                                      className="mt-1 h-3.5 w-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500 shrink-0 cursor-pointer"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedFindingId(f.id)}
+                                      className="flex-1 text-left min-w-0"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="font-mono text-xs font-bold text-slate-900">
+                                          {f.findingCode}
+                                        </span>
+                                        <span
+                                          className={`rounded px-2 py-0.5 text-[11px] font-mono font-bold tabular-nums shrink-0 ${
+                                            SEVERITY_BADGE_CLASS[f.severity]
+                                          }`}
+                                        >
+                                          {f.severity.toUpperCase()}{' '}
+                                          {f.cvssScore.toFixed(1)}
+                                        </span>
+                                      </div>
+                                      <div className="mt-1.5 text-sm font-semibold text-slate-900">
+                                        {f.title}
+                                      </div>
+                                      <div className="mt-1.5 flex items-center justify-between text-xs text-slate-500 font-mono">
+                                        <span className="truncate max-w-[165px]">
+                                          {f.affectedHosts.length > 1
+                                            ? `${f.affectedHosts.length} Affected Hosts`
+                                            : f.assetName}
+                                        </span>
+                                        <span className="shrink-0">
+                                          {f.pocs.length} PoC(s) ·{' '}
+                                          {f.currentStatus}
+                                        </span>
+                                      </div>
+                                      {f.remediationOwner && (
+                                        <div className="mt-1 text-[11px] text-sky-700 font-medium truncate">
+                                          Owner: {f.remediationOwner}
+                                        </div>
+                                      )}
+                                    </button>
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        </div>
+
+                      {/* Right Detailed Finding Writeup Editor */}
+                      <div className="lg:col-span-8 rounded-xl border border-slate-200 bg-white p-6 space-y-6">
+                        {activeFinding ? (
+                          <>
+                            {/* Finding Editor Top Action Bar */}
+                            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
+                              <div>
+                                <div className="text-xs font-mono text-slate-500">
+                                  {activeFinding.findingCode} · Folder:{' '}
+                                  {activeFinding.folderRawName || 'Manual Entry'}
+                                </div>
+                                <h2 className="text-lg font-bold text-slate-900 mt-0.5">
+                                  {activeFinding.title}
+                                </h2>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={aiGeneratingId === activeFinding.id}
+                                  onClick={() =>
+                                    handleGenerateFindingWithAI(activeFinding)
+                                  }
+                                  className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                                >
+                                  <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                                  {aiGeneratingId === activeFinding.id
+                                    ? 'Generating with Gemini Vision...'
+                                    : 'Generate Finding with AI'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleSaveFindingToLibrary(activeFinding)
+                                  }
+                                  className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                >
+                                  <BookOpen className="h-3.5 w-3.5" />
+                                  Save to Library
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCloneFinding(activeFinding)
+                                  }
+                                  title="Duplicate Finding"
+                                  className="flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                >
+                                  <Copy className="h-3.5 w-3.5" />
+                                  Clone
+                                </button>
+                                {activeAudit.findings.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleDeleteFinding(activeFinding.id)
+                                    }
+                                    title="Delete Finding"
+                                    aria-label={`Delete finding ${activeFinding.findingCode}`}
+                                    className="rounded-lg border border-slate-200 bg-white p-2 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-600"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Core Metadata Grid */}
+                            <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+                              <div className="md:col-span-6">
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  Polished Vulnerability Title
+                                </label>
+                                <input
+                                  type="text"
+                                  value={activeFinding.title}
+                                  onChange={(e) =>
+                                    updateFinding({
+                                      ...activeFinding,
+                                      title: e.target.value,
+                                    })
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-900"
+                                />
+                              </div>
+
+                              <div className="md:col-span-3">
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  Remediation Owner
+                                </label>
+                                <div className="relative">
+                                  <Users className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                                  <input
+                                    type="text"
+                                    value={activeFinding.remediationOwner || ''}
+                                    onChange={(e) =>
+                                      updateFinding({
+                                        ...activeFinding,
+                                        remediationOwner: e.target.value,
+                                      })
+                                    }
+                                    placeholder="e.g. Payments API Team"
+                                    className="w-full rounded-lg border border-slate-300 pl-8 pr-3 py-2 text-xs text-slate-900"
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="md:col-span-3">
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  Current Lifecycle Status
+                                </label>
+                                <select
+                                  value={activeFinding.currentStatus}
+                                  onChange={(e) =>
+                                    updateFinding({
+                                      ...activeFinding,
+                                      currentStatus: e.target
+                                        .value as FindingStatus,
+                                      closureDate:
+                                        e.target.value === 'Closed'
+                                          ? new Date()
+                                              .toISOString()
+                                              .slice(0, 10)
+                                          : activeFinding.closureDate,
+                                    })
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-900"
+                                >
+                                  <option value="Open">Open</option>
+                                  <option value="Partially Fixed">
+                                    Partially Fixed
+                                  </option>
+                                  <option value="Closed">Closed</option>
+                                  <option value="Reopened">Reopened</option>
+                                  <option value="Risk Accepted">
+                                    Risk Accepted
+                                  </option>
+                                </select>
+                              </div>
+                            </div>
+
+                            {/* Conditional CVSS Calculator Row (Only shown if CVSS checkbox enabled) */}
+                            {activeAudit.complianceSettings.cvss && (
+                              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-wrap items-center justify-between gap-4">
+                                <div className="space-y-1">
+                                  <div className="text-xs font-bold text-slate-900">
+                                    CVSS v{activeFinding.cvssVersion} Base Score & Vector
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-700">
+                                    <span className="font-bold text-slate-900">
+                                      Score: {activeFinding.cvssScore.toFixed(1)}{' '}
+                                      ({activeFinding.severity})
+                                    </span>
+                                    <span>·</span>
+                                    <span>{activeFinding.cvssVector}</span>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <select
+                                    value={activeFinding.severity}
+                                    onChange={(e) =>
+                                      updateFinding({
+                                        ...activeFinding,
+                                        severity: e.target.value as SeverityLevel,
+                                      })
+                                    }
+                                    aria-label="Finding Severity"
+                                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900"
+                                  >
+                                    <option value="Critical">Critical</option>
+                                    <option value="High">High</option>
+                                    <option value="Medium">Medium</option>
+                                    <option value="Low">Low</option>
+                                    <option value="Info">Info</option>
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowCvssModal(true)}
+                                    className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                                  >
+                                    <Calculator className="h-3.5 w-3.5 text-sky-400" />
+                                    Open CVSS v3.1 / v4.0 Calculator
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Affected Hosts / IPs Table per Finding (Crucial for 200-asset network scans) */}
+                            <div className="rounded-xl border border-slate-200 overflow-hidden">
+                              <div className="border-b border-slate-200 bg-slate-50 px-4 py-2.5 flex items-center justify-between">
+                                <span className="text-xs font-bold text-slate-800">
+                                  Affected Hosts / Endpoints Table (
+                                  {activeFinding.affectedHosts.length} Host(s))
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const nextHost = {
+                                      ipOrUrl: `10.40.1.${
+                                        10 + activeFinding.affectedHosts.length
+                                      }`,
+                                      hostname: `node-${
+                                        activeFinding.affectedHosts.length + 1
+                                      }.internal`,
+                                      portProtocol: '443/TCP',
+                                      status: activeFinding.currentStatus,
+                                      evidenceNote: 'Verified vulnerable',
+                                    };
+                                    updateFinding({
+                                      ...activeFinding,
+                                      affectedHosts: [
+                                        ...activeFinding.affectedHosts,
+                                        nextHost,
+                                      ],
+                                    });
+                                  }}
+                                  className="text-xs font-semibold text-sky-600 hover:text-sky-800"
+                                >
+                                  + Add Affected Host/IP
+                                </button>
+                              </div>
+                              <div className="max-h-48 overflow-y-auto">
+                                <table className="w-full text-left border-collapse text-xs">
+                                  <thead>
+                                    <tr className="border-b border-slate-200 bg-slate-50/50 text-[11px] text-slate-500">
+                                      <th className="py-2 px-4">Host IP / URL</th>
+                                      <th className="py-2 px-3">Port / Protocol</th>
+                                      <th className="py-2 px-3">Host Status</th>
+                                      <th className="py-2 px-4">
+                                        Verification Note
+                                      </th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-200 font-mono">
+                                    {activeFinding.affectedHosts.map((h, idx) => (
+                                      <tr key={idx}>
+                                        <td className="py-2 px-4 font-semibold text-slate-900">
+                                          {h.ipOrUrl}
+                                        </td>
+                                        <td className="py-2 px-3 text-slate-600">
+                                          {h.portProtocol || '443/HTTPS'}
+                                        </td>
+                                        <td className="py-2 px-3">
+                                          <span
+                                            className={`font-semibold ${
+                                              h.status === 'Closed'
+                                                ? 'text-emerald-700'
+                                                : 'text-red-700'
+                                            }`}
+                                          >
+                                            {h.status}
+                                          </span>
+                                        </td>
+                                        <td className="py-2 px-4 font-sans text-slate-600">
+                                          {h.evidenceNote || '—'}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+
+                            {/* Editable Writeup Fields */}
+                            <div className="space-y-4">
+                              <div>
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  1. Technical Description
+                                </label>
+                                <textarea
+                                  rows={3}
+                                  value={activeFinding.description}
+                                  onChange={(e) =>
+                                    updateFinding({
+                                      ...activeFinding,
+                                      description: e.target.value,
+                                    })
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 leading-relaxed"
+                                />
+                              </div>
+
+                              <div>
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  2. Business & Security Impact
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  value={activeFinding.businessImpact}
+                                  onChange={(e) =>
+                                    updateFinding({
+                                      ...activeFinding,
+                                      businessImpact: e.target.value,
+                                    })
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 leading-relaxed"
+                                />
+                              </div>
+
+                              <div>
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  3. Structured Steps to Reproduce (Aligned to PoC 1, PoC 2...)
+                                </label>
+                                <textarea
+                                  rows={3}
+                                  value={activeFinding.stepsToReproduce}
+                                  onChange={(e) =>
+                                    updateFinding({
+                                      ...activeFinding,
+                                      stepsToReproduce: e.target.value,
+                                    })
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono text-slate-900 leading-relaxed"
+                                />
+                              </div>
+
+                              <div>
+                                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                                  4. Actionable Engineering Remediation (Stack-Aware)
+                                </label>
+                                <textarea
+                                  rows={3}
+                                  value={activeFinding.remediation}
+                                  onChange={(e) =>
+                                    updateFinding({
+                                      ...activeFinding,
+                                      remediation: e.target.value,
+                                    })
+                                  }
+                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 leading-relaxed"
+                                />
+                              </div>
+                            </div>
+
+                            {/* Ordered PoC Evidence & In-Browser Annotator */}
+                            <div className="space-y-3 border-t border-slate-200 pt-4">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                                    Ordered Proof of Concept (PoC) Evidence (
+                                    {activeFinding.pocs.length})
+                                  </h3>
+                                  <p className="text-xs text-slate-500">
+                                    Click "Annotate / Redact PII" on any screenshot to draw red callout boxes or mask credentials before export.
+                                  </p>
+                                </div>
+
+                                <label className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer">
+                                  <Plus className="h-3.5 w-3.5" />
+                                  <span>Upload PoC Screenshot</span>
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    multiple
+                                    onChange={(e) => {
+                                      const files = e.target.files;
+                                      if (!files || files.length === 0) return;
+                                      Array.from(files).forEach((file, idx) => {
+                                        const reader = new FileReader();
+                                        reader.onload = () => {
+                                          const nextOrder =
+                                            activeFinding.pocs.length + idx + 1;
+                                          const newPoc: PoCEvidence = {
+                                            id: `poc-up-${Date.now()}-${idx}`,
+                                            orderNumber: nextOrder,
+                                            filename: file.name,
+                                            caption: `PoC ${nextOrder} — ${activeFinding.title} (${file.name})`,
+                                            dataUrl: String(
+                                              reader.result || ''
+                                            ),
+                                          };
+                                          updateFinding({
+                                            ...activeFinding,
+                                            pocs: [
+                                              ...activeFinding.pocs,
+                                              newPoc,
+                                            ],
+                                          });
+                                        };
+                                        reader.readAsDataURL(file);
+                                      });
+                                    }}
+                                    className="hidden"
+                                  />
+                                </label>
+                              </div>
+
+                              {activeFinding.pocs.length === 0 ? (
+                                <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-xs text-slate-500">
+                                  No PoC screenshots attached yet. Upload images above or ingest a structured PoC folder.
+                                </div>
+                              ) : (
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                  {activeFinding.pocs.map((poc) => (
+                                    <div
+                                      key={poc.id}
+                                      className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2"
+                                    >
+                                      <div className="flex items-center justify-between text-xs">
+                                        <span className="font-mono font-bold text-slate-900 truncate">
+                                          PoC {poc.orderNumber} ({poc.filename})
+                                          {poc.annotations &&
+                                            poc.annotations.length > 0 && (
+                                              <span className="ml-1.5 font-normal text-sky-700">
+                                                · {poc.annotations.length} layer(s)
+                                              </span>
+                                            )}
+                                        </span>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setAnnotatingPoc(poc)
+                                            }
+                                            className="flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                                          >
+                                            <Edit3 className="h-3 w-3 text-sky-400" />
+                                            Annotate / Redact PII
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              updateFinding({
+                                                ...activeFinding,
+                                                pocs: activeFinding.pocs.filter(
+                                                  (p) => p.id !== poc.id
+                                                ),
+                                              })
+                                            }
+                                            aria-label={`Delete PoC ${poc.orderNumber}`}
+                                            className="rounded p-1 text-slate-400 hover:text-red-600"
+                                          >
+                                            <Trash2 className="h-3.5 w-3.5" />
+                                          </button>
+                                        </div>
+                                      </div>
+
+                                      <img
+                                        src={poc.dataUrl}
+                                        alt={poc.caption}
+                                        className="w-full h-40 object-cover rounded-lg border border-slate-300 bg-slate-950"
+                                      />
+
+                                      <input
+                                        type="text"
+                                        value={poc.caption}
+                                        onChange={(e) =>
+                                          updateFinding({
+                                            ...activeFinding,
+                                            pocs: activeFinding.pocs.map((p) =>
+                                              p.id === poc.id
+                                                ? {
+                                                    ...p,
+                                                    caption: e.target.value,
+                                                  }
+                                                : p
+                                            ),
+                                          })
+                                        }
+                                        aria-label={`Caption for PoC ${poc.orderNumber}`}
+                                        className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                                      />
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Dynamic Compliance Mappings (Strictly Filtered by Audit Checkbox Selector!) */}
+                            <div className="space-y-3 border-t border-slate-200 pt-4">
+                              <div className="flex items-center justify-between">
+                                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                                  Enabled Compliance & Scoring Mappings
+                                </h3>
+                                <button
+                                  type="button"
+                                  onClick={() => setAuditTab('compliance')}
+                                  className="text-xs font-semibold text-sky-600 hover:text-sky-800"
+                                >
+                                  Configure Enabled Frameworks →
+                                </button>
+                              </div>
+
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                {activeAudit.complianceSettings.owasp && (
+                                  <div>
+                                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                                      {getContextualOwaspLabel(
+                                        activeAudit.assessmentType
+                                      )}
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={
+                                        activeFinding.compliance.owasp || ''
+                                      }
+                                      onChange={(e) =>
+                                        updateFinding({
+                                          ...activeFinding,
+                                          compliance: {
+                                            ...activeFinding.compliance,
+                                            owasp: e.target.value,
+                                          },
+                                        })
+                                      }
+                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                    />
+                                  </div>
+                                )}
+
+                                {activeAudit.complianceSettings.cweMitre && (
+                                  <>
+                                    <div>
+                                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                                        CWE ID & Name
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={
+                                          activeFinding.compliance.cweId || ''
+                                        }
+                                        onChange={(e) =>
+                                          updateFinding({
+                                            ...activeFinding,
+                                            compliance: {
+                                              ...activeFinding.compliance,
+                                              cweId: e.target.value,
+                                            },
+                                          })
+                                        }
+                                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                                        MITRE ATT&CK Technique / CVE Reference
+                                      </label>
+                                      <input
+                                        type="text"
+                                        value={
+                                          activeFinding.compliance
+                                            .mitreAttack || ''
+                                        }
+                                        onChange={(e) =>
+                                          updateFinding({
+                                            ...activeFinding,
+                                            compliance: {
+                                              ...activeFinding.compliance,
+                                              mitreAttack: e.target.value,
+                                            },
+                                          })
+                                        }
+                                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                      />
+                                    </div>
+                                  </>
+                                )}
+
+                                {activeAudit.complianceSettings.certIn && (
+                                  <div>
+                                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                                      CERT-In Guidelines & Reporting Category
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={
+                                        activeFinding.compliance
+                                          .certInCategory || ''
+                                      }
+                                      onChange={(e) =>
+                                        updateFinding({
+                                          ...activeFinding,
+                                          compliance: {
+                                            ...activeFinding.compliance,
+                                            certInCategory: e.target.value,
+                                          },
+                                        })
+                                      }
+                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                    />
+                                  </div>
+                                )}
+
+                                {activeAudit.complianceSettings.iso27001 && (
+                                  <div>
+                                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                                      ISO/IEC 27001:2022 Control
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={
+                                        activeFinding.compliance.iso27001 || ''
+                                      }
+                                      onChange={(e) =>
+                                        updateFinding({
+                                          ...activeFinding,
+                                          compliance: {
+                                            ...activeFinding.compliance,
+                                            iso27001: e.target.value,
+                                          },
+                                        })
+                                      }
+                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                    />
+                                  </div>
+                                )}
+
+                                {activeAudit.complianceSettings.pciDss && (
+                                  <div>
+                                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                                      PCI-DSS v4.0 Requirement
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={
+                                        activeFinding.compliance.pciDss || ''
+                                      }
+                                      onChange={(e) =>
+                                        updateFinding({
+                                          ...activeFinding,
+                                          compliance: {
+                                            ...activeFinding.compliance,
+                                            pciDss: e.target.value,
+                                          },
+                                        })
+                                      }
+                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                    />
+                                  </div>
+                                )}
+
+                                {activeAudit.complianceSettings.nist80053 && (
+                                  <div>
+                                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                                      NIST SP 800-53 / CSF Control
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={
+                                        activeFinding.compliance.nist80053 || ''
+                                      }
+                                      onChange={(e) =>
+                                        updateFinding({
+                                          ...activeFinding,
+                                          compliance: {
+                                            ...activeFinding.compliance,
+                                            nist80053: e.target.value,
+                                          },
+                                        })
+                                      }
+                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                    />
+                                  </div>
+                                )}
+
+                                {activeAudit.complianceSettings.soc2 && (
+                                  <div>
+                                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                                      SOC 2 Trust Services Criteria
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={
+                                        activeFinding.compliance.soc2 || ''
+                                      }
+                                      onChange={(e) =>
+                                        updateFinding({
+                                          ...activeFinding,
+                                          compliance: {
+                                            ...activeFinding.compliance,
+                                            soc2: e.target.value,
+                                          },
+                                        })
+                                      }
+                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="p-12 text-center text-sm text-slate-500">
+                            No findings in this audit yet. Click "Add Manual Finding" or open "PoC Folder / ZIP Importer".
+                          </div>
+                        )}
+                      </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* =============================================================
+                  TAB 2: STRUCTURED POC FOLDER / ZIP IMPORTER
+                  ============================================================= */}
+              {auditTab === 'importer' && (
+                <PoCFolderImporter
+                  auditPrefix={activeAudit.title
+                    .split(/\s+/)
+                    .slice(0, 2)
+                    .map((w) => w.replace(/[^A-Za-z]/g, '').toUpperCase().slice(0, 4))
+                    .join('-')}
+                  existingFindingCount={activeAudit.findings.length}
+                  onIngestFindings={async (newFindings, autoRunAi) => {
+                    const updatedAudit: Audit = {
+                      ...activeAudit,
+                      findings: [...activeAudit.findings, ...newFindings],
+                    };
+                    updateAudit(updatedAudit);
+                    if (newFindings[0]) {
+                      setSelectedFindingId(newFindings[0].id);
+                    }
+                    setAuditTab('findings');
+
+                    if (autoRunAi && newFindings.length > 0) {
+                      for (const nf of newFindings) {
+                        await handleGenerateFindingWithAI(nf);
+                      }
+                    }
+                  }}
+                />
+              )}
+
+              {/* =============================================================
+                  TAB 3: STAGE 2 RETESTING LOOP & CLOSURE GATE
+                  ============================================================= */}
+              {auditTab === 'retesting' && (
+                <RetestLoopManager
+                  audit={activeAudit}
+                  client={activeClient}
+                  branding={state.branding}
+                  onUpdateAudit={updateAudit}
+                />
+              )}
+
+              {/* =============================================================
+                  TAB 4: SCOPE & ASSET INVENTORY (200+ ASSETS SUPPORT)
+                  ============================================================= */}
+              {auditTab === 'scope' && (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                  <div className="lg:col-span-4 rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Bulk Paste Scope Assets (IPs, Subnets, URLs, App Packages)
+                    </h3>
+                    <p className="text-xs text-slate-600">
+                      Paste newline- or comma-separated IPs, hostnames, API endpoints, or mobile package identifiers.
+                    </p>
+                    <textarea
+                      rows={6}
+                      value={bulkScopeText}
+                      onChange={(e) => setBulkScopeText(e.target.value)}
+                      placeholder="10.40.5.10&#10;10.40.5.11&#10;https://checkout.apexfinserve.com"
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono text-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleBulkAddScopeAssets}
+                      disabled={!bulkScopeText.trim()}
+                      className="w-full rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+                    >
+                      Add Assets to Scope Inventory
+                    </button>
+                  </div>
+
+                  <div className="lg:col-span-8 rounded-xl border border-slate-200 bg-white overflow-hidden">
+                    <div className="border-b border-slate-200 bg-slate-50 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+                      <div>
+                        <h3 className="text-sm font-bold text-slate-900">
+                          In-Scope Asset Inventory ({activeAudit.scopeAssets.length}{' '}
+                          Assets)
+                        </h3>
+                        <p className="text-xs text-slate-500">
+                          Included in Sheet 3 of the exported Excel Tracker (.xlsx).
+                        </p>
+                      </div>
+                      <input
+                        type="text"
+                        value={scopeSearch}
+                        onChange={(e) => setScopeSearch(e.target.value)}
+                        placeholder="Search IP, hostname, or OS..."
+                        aria-label="Search scope inventory"
+                        className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 w-60"
+                      />
+                    </div>
+
+                    <div className="overflow-x-auto max-h-[540px]">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                            <th className="py-2.5 px-4">#</th>
+                            <th className="py-2.5 px-4">Target Identifier</th>
+                            <th className="py-2.5 px-4">Hostname</th>
+                            <th className="py-2.5 px-4">Environment</th>
+                            <th className="py-2.5 px-4">OS / Tech Stack</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 font-mono">
+                          {activeAudit.scopeAssets
+                            .filter(
+                              (s) =>
+                                !scopeSearch.trim() ||
+                                s.identifier
+                                  .toLowerCase()
+                                  .includes(scopeSearch.toLowerCase()) ||
+                                (s.hostname || '')
+                                  .toLowerCase()
+                                  .includes(scopeSearch.toLowerCase()) ||
+                                (s.osOrTechStack || '')
+                                  .toLowerCase()
+                                  .includes(scopeSearch.toLowerCase())
+                            )
+                            .map((asset, idx) => (
+                              <tr key={asset.id} className="hover:bg-slate-50">
+                                <td className="py-2 px-4 text-slate-400 tabular-nums">
+                                  {idx + 1}
+                                </td>
+                                <td className="py-2 px-4 font-semibold text-slate-900">
+                                  {asset.identifier}
+                                </td>
+                                <td className="py-2 px-4 text-slate-600">
+                                  {asset.hostname || '—'}
+                                </td>
+                                <td className="py-2 px-4 font-sans text-slate-700">
+                                  {asset.environment}
+                                </td>
+                                <td className="py-2 px-4 font-sans text-slate-600">
+                                  {asset.osOrTechStack || '—'}
+                                </td>
+                              </tr>
+                            ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* =============================================================
+                  TAB 5: CONFIGURABLE SCORING & COMPLIANCE CHECKBOX SELECTOR
+                  ============================================================= */}
+              {auditTab === 'compliance' && (
+                <div className="space-y-6">
+                  <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+                    <div>
+                      <h2 className="text-lg font-bold text-slate-900">
+                        Configurable Scoring & Compliance Standards (Checkbox Selector)
+                      </h2>
+                      <p className="text-xs text-slate-600 mt-1">
+                        Enable or disable scoring & compliance frameworks for this specific engagement. Only checked frameworks appear in the finding editor, AI writeup generator, compliance matrices, and exported Word/Excel deliverables.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {(
+                        [
+                          {
+                            key: 'cvss',
+                            title: 'CVSS Calculator (v3.1 & v4.0)',
+                            desc: 'Interactive CVSS v3.1 & v4.0 base score calculator, vector string, and severity classification.',
+                          },
+                          {
+                            key: 'owasp',
+                            title: `OWASP (${getContextualOwaspLabel(
+                              activeAudit.assessmentType
+                            )})`,
+                            desc: 'Auto-contextualized by audit type (OWASP Top 10, WSTG, MASVS, API Security Top 10).',
+                          },
+                          {
+                            key: 'cweMitre',
+                            title: 'CWE / CVE & MITRE ATT&CK',
+                            desc: 'Common Weakness Enumeration (CWE ID), CVE reference, and MITRE ATT&CK Technique IDs.',
+                          },
+                          {
+                            key: 'certIn',
+                            title: 'CERT-In Guidelines & Audit Format',
+                            desc: 'CERT-In empanelled technical reporting metadata and directive compliance fields.',
+                          },
+                          {
+                            key: 'iso27001',
+                            title: 'ISO/IEC 27001:2022 Annex A',
+                            desc: 'Enterprise Information Security Management System (ISMS) Annex A control mapping.',
+                          },
+                          {
+                            key: 'pciDss',
+                            title: 'PCI-DSS v4.0',
+                            desc: 'Payment Card Industry Data Security Standard v4.0 requirement alignment.',
+                          },
+                          {
+                            key: 'nist80053',
+                            title: 'NIST SP 800-53 Rev. 5 / CSF 2.0',
+                            desc: 'NIST security and privacy control family mapping.',
+                          },
+                          {
+                            key: 'soc2',
+                            title: 'AICPA SOC 2 Trust Services Criteria',
+                            desc: 'SOC 2 Common Criteria (CC6/CC7) mapping for SaaS & cloud platforms.',
+                          },
+                        ] as {
+                          key: keyof ComplianceSettings;
+                          title: string;
+                          desc: string;
+                        }[]
+                      ).map((item) => {
+                        const checked =
+                          activeAudit.complianceSettings[item.key];
+                        return (
+                          <label
+                            key={item.key}
+                            className={`flex items-start gap-3 rounded-xl border p-4 cursor-pointer transition-colors ${
+                              checked
+                                ? 'border-slate-900 bg-slate-50/80'
+                                : 'border-slate-200 bg-white hover:bg-slate-50'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                updateAudit({
+                                  ...activeAudit,
+                                  complianceSettings: {
+                                    ...activeAudit.complianceSettings,
+                                    [item.key]: e.target.checked,
+                                  },
+                                })
+                              }
+                              className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-900"
+                            />
+                            <div>
+                              <div className="text-sm font-bold text-slate-900">
+                                {item.title}
+                              </div>
+                              <div className="text-xs text-slate-600 mt-0.5">
+                                {item.desc}
+                              </div>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Live Filtered Compliance Summary Matrix */}
+                  <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                    <div className="border-b border-slate-200 bg-slate-50 px-6 py-4">
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Live Compliance Alignment Matrix (Filtered to Checked Standards)
+                      </h3>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-xs">
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                            <th className="py-3 px-4">ID</th>
+                            <th className="py-3 px-4">Finding Title</th>
+                            {activeAudit.complianceSettings.cvss && (
+                              <th className="py-3 px-4">CVSS</th>
+                            )}
+                            {activeAudit.complianceSettings.owasp && (
+                              <th className="py-3 px-4">OWASP</th>
+                            )}
+                            {activeAudit.complianceSettings.cweMitre && (
+                              <th className="py-3 px-4">CWE / MITRE</th>
+                            )}
+                            {activeAudit.complianceSettings.certIn && (
+                              <th className="py-3 px-4">CERT-In</th>
+                            )}
+                            {activeAudit.complianceSettings.iso27001 && (
+                              <th className="py-3 px-4">ISO 27001</th>
+                            )}
+                            {activeAudit.complianceSettings.pciDss && (
+                              <th className="py-3 px-4">PCI-DSS v4.0</th>
+                            )}
+                            {activeAudit.complianceSettings.nist80053 && (
+                              <th className="py-3 px-4">NIST 800-53</th>
+                            )}
+                            {activeAudit.complianceSettings.soc2 && (
+                              <th className="py-3 px-4">SOC 2</th>
+                            )}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200">
+                          {activeAudit.findings.map((f) => (
+                            <tr key={f.id} className="hover:bg-slate-50">
+                              <td className="py-3 px-4 font-mono font-bold text-slate-900">
+                                {f.findingCode}
+                              </td>
+                              <td className="py-3 px-4 font-semibold text-slate-900">
+                                {f.title}
+                              </td>
+                              {activeAudit.complianceSettings.cvss && (
+                                <td className="py-3 px-4 font-mono">
+                                  {f.cvssScore.toFixed(1)} ({f.severity})
+                                </td>
+                              )}
+                              {activeAudit.complianceSettings.owasp && (
+                                <td className="py-3 px-4">
+                                  {f.compliance.owasp || '—'}
+                                </td>
+                              )}
+                              {activeAudit.complianceSettings.cweMitre && (
+                                <td className="py-3 px-4">
+                                  {[f.compliance.cweId, f.compliance.mitreAttack]
+                                    .filter(Boolean)
+                                    .join(' · ') || '—'}
+                                </td>
+                              )}
+                              {activeAudit.complianceSettings.certIn && (
+                                <td className="py-3 px-4">
+                                  {f.compliance.certInCategory || '—'}
+                                </td>
+                              )}
+                              {activeAudit.complianceSettings.iso27001 && (
+                                <td className="py-3 px-4">
+                                  {f.compliance.iso27001 || '—'}
+                                </td>
+                              )}
+                              {activeAudit.complianceSettings.pciDss && (
+                                <td className="py-3 px-4">
+                                  {f.compliance.pciDss || '—'}
+                                </td>
+                              )}
+                              {activeAudit.complianceSettings.nist80053 && (
+                                <td className="py-3 px-4">
+                                  {f.compliance.nist80053 || '—'}
+                                </td>
+                              )}
+                              {activeAudit.complianceSettings.soc2 && (
+                                <td className="py-3 px-4">
+                                  {f.compliance.soc2 || '—'}
+                                </td>
+                              )}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* =============================================================
+                  TAB 6: THREE WORD (.DOCX) TEMPLATES & EXCEL (.XLSX) ENGINE
+                  ============================================================= */}
+              {auditTab === 'deliverables' && (
+                <div className="space-y-6">
+                  {/* Executive Narrative & Report Metadata Editor */}
+                  <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Report Executive Summary & Methodology Narrative (Embedded in .DOCX Deliverables)
+                    </h3>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Report Version Tag
+                        </label>
+                        <input
+                          type="text"
+                          value={activeAudit.reportVersion}
+                          onChange={(e) =>
+                            updateAudit({
+                              ...activeAudit,
+                              reportVersion: e.target.value,
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono text-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Lead Security Auditor
+                        </label>
+                        <input
+                          type="text"
+                          value={activeAudit.leadAuditor}
+                          onChange={(e) =>
+                            updateAudit({
+                              ...activeAudit,
+                              leadAuditor: e.target.value,
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          QA Practice Reviewer
+                        </label>
+                        <input
+                          type="text"
+                          value={activeAudit.reviewerName}
+                          onChange={(e) =>
+                            updateAudit({
+                              ...activeAudit,
+                              reviewerName: e.target.value,
+                            })
+                          }
+                          className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Executive Summary Narrative
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={activeAudit.executiveSummaryText}
+                        onChange={(e) =>
+                          updateAudit({
+                            ...activeAudit,
+                            executiveSummaryText: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 leading-relaxed"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                    {/* Template 1: Draft Report Template */}
+                    <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
+                      <div className="space-y-2">
+                        <div className="text-xs font-mono uppercase tracking-wider text-amber-700 font-semibold">
+                          Word Template #1
+                        </div>
+                        <h3 className="text-base font-bold text-slate-900">
+                          Draft Report Template (.DOCX)
+                        </h3>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Includes prominent{' '}
+                          <code className="font-mono">
+                            DRAFT — FOR REVIEW ONLY
+                          </code>{' '}
+                          header banner, lighter review layout, inline reviewer/client remark placeholders, and open discussion notes for Stage 1 working reviews or mid-Stage 2 iterations.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          generateWordReportDocx(
+                            activeAudit,
+                            activeClient,
+                            state.branding,
+                            'draft'
+                          )
+                        }
+                        className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-900 hover:bg-slate-100"
+                      >
+                        <FileText className="h-4 w-4 text-amber-600" />
+                        Download Draft Word Report (.DOCX)
+                      </button>
+                    </div>
+
+                    {/* Template 2: Formal VAPT Report Template */}
+                    <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
+                      <div className="space-y-2">
+                        <div className="text-xs font-mono uppercase tracking-wider text-sky-700 font-semibold">
+                          Word Template #2
+                        </div>
+                        <h3 className="text-base font-bold text-slate-900">
+                          Formal VAPT Report Template (.DOCX)
+                        </h3>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Full executive-ready Word document with Branded Cover Page, Document Control Table, Executive Summary, Severity Distribution, Summary Table, and Detailed Technical Findings with embedded numbered PoC screenshots.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          generateWordReportDocx(
+                            activeAudit,
+                            activeClient,
+                            state.branding,
+                            'formal'
+                          )
+                        }
+                        className="w-full flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800"
+                      >
+                        <FileText className="h-4 w-4 text-sky-400" />
+                        Download Formal VAPT Report (.DOCX)
+                      </button>
+                    </div>
+
+                    {/* Template 3: Final Closure Report Template */}
+                    <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
+                      <div className="space-y-2">
+                        <div className="text-xs font-mono uppercase tracking-wider text-emerald-700 font-semibold">
+                          Word Template #3 (Post-100% Closure)
+                        </div>
+                        <h3 className="text-base font-bold text-slate-900">
+                          Final Closure Report & Certificate (.DOCX)
+                        </h3>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Confirmatory closure layout with Remediation Journey Summary, Complete Vulnerability Closure Matrix, Retest Evidence Appendix, and Formal Safe-to-Host Clearance Certificate page.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!auditReadiness?.isReadyForClosure}
+                        onClick={() =>
+                          generateWordReportDocx(
+                            activeAudit,
+                            activeClient,
+                            state.branding,
+                            'closure'
+                          )
+                        }
+                        className="w-full flex items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500"
+                      >
+                        <Award className="h-4 w-4" />
+                        {auditReadiness?.isReadyForClosure
+                          ? 'Download Final Closure Report (.DOCX)'
+                          : `Locked (${auditReadiness?.closedCount}/${auditReadiness?.total} Closed)`}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Multi-Sheet Excel Tracker & Print PDF Card */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
+                      <div className="space-y-2">
+                        <div className="text-xs font-mono uppercase tracking-wider text-emerald-700 font-semibold">
+                          3-Sheet SheetJS Engine
+                        </div>
+                        <h3 className="text-base font-bold text-slate-900">
+                          Multi-Sheet Excel Vulnerability Tracker (.XLSX)
+                        </h3>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Generates 3 structured sheets:{' '}
+                          <strong>Sheet 1: Dashboard Summary</strong>,{' '}
+                          <strong>Sheet 2: Vulnerability Tracker</strong> (with dynamic columns for Stage 1 + every Retest iteration), and{' '}
+                          <strong>Sheet 3: Asset Scope Inventory</strong> (
+                          {activeAudit.scopeAssets.length} hosts).
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          generateExcelTrackerXlsx(
+                            activeAudit,
+                            activeClient,
+                            state.branding
+                          )
+                        }
+                        className="w-full flex items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-800"
+                      >
+                        <FileSpreadsheet className="h-4 w-4" />
+                        Download Multi-Sheet Excel Tracker (.XLSX)
+                      </button>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
+                      <div className="space-y-2">
+                        <div className="text-xs font-mono uppercase tracking-wider text-slate-500 font-semibold">
+                          Executive Print Layout
+                        </div>
+                        <h3 className="text-base font-bold text-slate-900">
+                          Print-Ready PDF Report View
+                        </h3>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Triggers the print-optimized executive stylesheet hiding navigation chrome for direct Save-as-PDF archiving.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => window.print()}
+                        className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-900 hover:bg-slate-100"
+                      >
+                        <Printer className="h-4 w-4" />
+                        Print / Save Executive PDF View
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* =================================================================
+              SECTION 3: REUSABLE VULNERABILITY KNOWLEDGE BASE
+              ================================================================= */}
+          {mainSection === 'library' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h1 className="text-2xl font-bold text-slate-900">
+                    Vulnerability Knowledge Base ({state.library.length} Templates)
+                  </h1>
+                  <p className="text-sm text-slate-600 mt-0.5">
+                    Standardized, reusable VAPT finding writeups with pre-mapped OWASP, CWE, and MITRE controls.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                    <input
+                      type="text"
+                      value={librarySearch}
+                      onChange={(e) => setLibrarySearch(e.target.value)}
+                      placeholder="Search knowledge base..."
+                      aria-label="Search vulnerability knowledge base"
+                      className="rounded-lg border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 w-56"
+                    />
+                  </div>
+                  <select
+                    value={libraryCategoryFilter}
+                    onChange={(e) => setLibraryCategoryFilter(e.target.value)}
+                    aria-label="Filter library by assessment category"
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800"
+                  >
+                    <option value="ALL">All Categories</option>
+                    {ASSESSMENT_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewLibraryModal(true)}
+                    className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    New Writeup Template
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {state.library
+                  .filter((item) => {
+                    if (
+                      libraryCategoryFilter !== 'ALL' &&
+                      item.category !== libraryCategoryFilter
+                    ) {
+                      return false;
+                    }
+                    if (librarySearch.trim()) {
+                      const q = librarySearch.toLowerCase();
+                      return (
+                        item.title.toLowerCase().includes(q) ||
+                        item.description.toLowerCase().includes(q)
+                      );
+                    }
+                    return true;
+                  })
+                  .map((item) => (
+                    <div
+                      key={item.id}
+                      className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-xs font-mono text-slate-500">
+                          <span>{item.category}</span>
+                          <span
+                            className={`rounded px-2 py-0.5 text-[11px] font-mono font-bold tabular-nums ${
+                              SEVERITY_BADGE_CLASS[item.severity]
+                            }`}
+                          >
+                            {item.severity.toUpperCase()} {item.cvssScore.toFixed(1)}
+                          </span>
+                        </div>
+                        <h3 className="text-base font-bold text-slate-900">
+                          {item.title}
+                        </h3>
+                        <p className="text-xs text-slate-600 line-clamp-3">
+                          {item.description}
+                        </p>
+                        <div className="text-[11px] font-mono text-slate-500 pt-1">
+                          {item.compliance.owasp} · {item.compliance.cweId}
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleInsertLibraryItemToAudit(item)}
+                        className="w-full rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                      >
+                        Insert into "{activeAudit?.title}"
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
+          {/* =================================================================
+              SECTION 4: BRANDING & REPORT TEMPLATE SETTINGS
+              ================================================================= */}
+          {mainSection === 'branding' && (
+            <div className="max-w-3xl space-y-6">
+              <div>
+                <h1 className="text-2xl font-bold text-slate-900">
+                  Branding & Document Control Settings
+                </h1>
+                <p className="text-sm text-slate-600 mt-0.5">
+                  Configure your Audit Firm branding, Signatory credentials, CERT-In Empanelled ID, and Confidentiality footers applied across all 3 Word (.docx) templates, Excel trackers, and Client Portals.
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Audit Firm / Practice Name
+                    </label>
+                    <input
+                      type="text"
+                      value={state.branding.auditFirmName}
+                      onChange={(e) =>
+                        setState({
+                          ...state,
+                          branding: {
+                            ...state.branding,
+                            auditFirmName: e.target.value,
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      CERT-In / Practice Empanelment ID
+                    </label>
+                    <input
+                      type="text"
+                      value={state.branding.certInEmpanelledId}
+                      onChange={(e) =>
+                        setState({
+                          ...state,
+                          branding: {
+                            ...state.branding,
+                            certInEmpanelledId: e.target.value,
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Authorized Signatory Name & Certifications
+                    </label>
+                    <input
+                      type="text"
+                      value={state.branding.signatoryName}
+                      onChange={(e) =>
+                        setState({
+                          ...state,
+                          branding: {
+                            ...state.branding,
+                            signatoryName: e.target.value,
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Signatory Title
+                    </label>
+                    <input
+                      type="text"
+                      value={state.branding.signatoryTitle}
+                      onChange={(e) =>
+                        setState({
+                          ...state,
+                          branding: {
+                            ...state.branding,
+                            signatoryTitle: e.target.value,
+                          },
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Document Classification Banner
+                  </label>
+                  <select
+                    value={state.branding.documentClassification}
+                    onChange={(e) =>
+                      setState({
+                        ...state,
+                        branding: {
+                          ...state.branding,
+                          documentClassification: e.target
+                            .value as typeof state.branding.documentClassification,
+                        },
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                  >
+                    <option value="STRICTLY CONFIDENTIAL">
+                      STRICTLY CONFIDENTIAL
+                    </option>
+                    <option value="CONFIDENTIAL — INTERNAL & CLIENT ONLY">
+                      CONFIDENTIAL — INTERNAL & CLIENT ONLY
+                    </option>
+                    <option value="RESTRICTED">RESTRICTED</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Confidentiality Footer Text
+                  </label>
+                  <input
+                    type="text"
+                    value={state.branding.confidentialityFooter}
+                    onChange={(e) =>
+                      setState({
+                        ...state,
+                        branding: {
+                          ...state.branding,
+                          confidentialityFooter: e.target.value,
+                        },
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Interactive Modals */}
+      {showCvssModal && activeFinding && (
+        <CVSSCalculatorModal
+          initialVersion={activeFinding.cvssVersion}
+          initialVector={activeFinding.cvssVector}
+          onApply={(res) => {
+            updateFinding({
+              ...activeFinding,
+              cvssVersion: res.version,
+              cvssVector: res.vector,
+              cvssScore: res.score,
+              severity: res.severity,
+            });
+          }}
+          onClose={() => setShowCvssModal(false)}
+        />
+      )}
+
+      {annotatingPoc && activeFinding && (
+        <PoCAnnotatorModal
+          poc={annotatingPoc}
+          onSave={(updatedPoc) => {
+            updateFinding({
+              ...activeFinding,
+              pocs: activeFinding.pocs.map((p) =>
+                p.id === updatedPoc.id ? updatedPoc : p
+              ),
+            });
+          }}
+          onClose={() => setAnnotatingPoc(null)}
+        />
+      )}
+
+      {/* New Audit Modal */}
+      {showNewAuditModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleCreateNewAudit}
+            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4"
+          >
+            <h2 className="text-base font-bold text-slate-900">
+              Create New VAPT Audit Engagement
+            </h2>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Client Organization
+              </label>
+              <select
+                value={newAuditClientId}
+                onChange={(e) => setNewAuditClientId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+              >
+                {state.clients.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Engagement Title
+              </label>
+              <input
+                type="text"
+                required
+                value={newAuditTitle}
+                onChange={(e) => setNewAuditTitle(e.target.value)}
+                placeholder="e.g., Core Payment Gateway API Security VAPT"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Assessment Type
+              </label>
+              <select
+                value={newAuditType}
+                onChange={(e) =>
+                  setNewAuditType(e.target.value as AssessmentType)
+                }
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+              >
+                {ASSESSMENT_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowNewAuditModal(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                Create VAPT Audit
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* New Client Modal */}
+      {showNewClientModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleCreateNewClient}
+            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4"
+          >
+            <h2 className="text-base font-bold text-slate-900">
+              Add New Client Organization
+            </h2>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Organization Name
+              </label>
+              <input
+                type="text"
+                required
+                value={newClientName}
+                onChange={(e) => setNewClientName(e.target.value)}
+                placeholder="e.g., Horizon Digital Bank Ltd."
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Industry Vertical
+              </label>
+              <input
+                type="text"
+                value={newClientIndustry}
+                onChange={(e) => setNewClientIndustry(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Primary CISO / Stakeholder Contact
+              </label>
+              <input
+                type="text"
+                value={newClientContact}
+                onChange={(e) => setNewClientContact(e.target.value)}
+                placeholder="e.g., Priya Nair (CISO)"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowNewClientModal(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                Add Client Organization
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* New Library Writeup Template Modal */}
+      {showNewLibraryModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <form
+            onSubmit={handleCreateCustomLibraryItem}
+            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4"
+          >
+            <h2 className="text-base font-bold text-slate-900">
+              Create Standardized Vulnerability Template
+            </h2>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Vulnerability Title
+              </label>
+              <input
+                type="text"
+                required
+                value={newLibTitle}
+                onChange={(e) => setNewLibTitle(e.target.value)}
+                placeholder="e.g., OAuth2 Redirect URI Open Redirect & Token Leakage"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Assessment Category
+                </label>
+                <select
+                  value={newLibCategory}
+                  onChange={(e) =>
+                    setNewLibCategory(e.target.value as AssessmentType)
+                  }
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                >
+                  {ASSESSMENT_TYPES.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Default Severity
+                </label>
+                <select
+                  value={newLibSeverity}
+                  onChange={(e) =>
+                    setNewLibSeverity(e.target.value as SeverityLevel)
+                  }
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                >
+                  <option value="Critical">Critical</option>
+                  <option value="High">High</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Low">Low</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Technical Description
+              </label>
+              <textarea
+                rows={2}
+                value={newLibDesc}
+                onChange={(e) => setNewLibDesc(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Business Impact
+              </label>
+              <textarea
+                rows={2}
+                value={newLibImpact}
+                onChange={(e) => setNewLibImpact(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Recommended Remediation
+              </label>
+              <textarea
+                rows={2}
+                value={newLibRemediation}
+                onChange={(e) => setNewLibRemediation(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowNewLibraryModal(false)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              >
+                Save to Knowledge Base
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Global Command Palette (Ctrl/Cmd + K) */}
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        clients={state.clients}
+        audits={state.audits}
+        library={state.library}
+        onClose={() => setCommandPaletteOpen(false)}
+        onSelectSection={(sec) => setMainSection(sec)}
+        onSelectAudit={(audId, tab) => handleSelectAudit(audId, tab || 'findings')}
+        onSelectFinding={handleSelectFindingFromPalette}
+        onOpenClientPortal={(cId) => {
+          setSelectedClientId(cId);
+          const firstAud = state.audits.find((a) => a.clientId === cId);
+          if (firstAud) setSelectedAuditId(firstAud.id);
+          setClientPortalMode(true);
+        }}
+        onOpenNewClient={() => setShowNewClientModal(true)}
+        onOpenNewAudit={() => setShowNewAuditModal(true)}
+        onToggleSidebarCollapse={() => setSidebarCollapsed((c) => !c)}
+        onInsertLibraryItem={handleInsertLibraryItemToAudit}
+      />
+    </div>
+  );
+}

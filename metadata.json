@@ -1,0 +1,6 @@
+{
+  "name": "AegisVAPT — Enterprise VAPT Report Maker, Retesting Tracker & Client Portal",
+  "description": "Full-stack Vulnerability Assessment & Penetration Testing (VAPT) report generator, multi-iteration retesting tracker, PoC folder ingestion engine, and branded client portal powered by Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
