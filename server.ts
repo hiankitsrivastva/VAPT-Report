@@ -171,6 +171,213 @@ Ensure:
   }
 });
 
+const TEMPLATE_SECTION_IDS = [
+  'cover',
+  'doc-control',
+  'exec-summary',
+  'methodology',
+  'scope',
+  'compliance',
+  'summary-table',
+  'findings',
+  'retest-closure',
+] as const;
+
+const TEMPLATE_CATEGORIES = [
+  'Formal VAPT',
+  'Draft',
+  'Closure Certificate',
+  'Executive Brief',
+  'Compliance Annex',
+] as const;
+
+const MAX_PDF_BASE64_CHARS = 28 * 1024 * 1024; // ~20 MB decoded PDF
+const MAX_DOCX_OUTLINE_CHARS = 65000;
+
+app.post('/api/templates/extract', async (req, res) => {
+  try {
+    const body = req.body as {
+      sourceKind?: unknown;
+      fileName?: unknown;
+      pdfBase64?: unknown;
+      outlineText?: unknown;
+    };
+
+    const sourceKind = body?.sourceKind;
+    const rawFileName =
+      typeof body?.fileName === 'string'
+        ? body.fileName.replace(/[\r\n]+/g, ' ').trim().slice(0, 120)
+        : 'report';
+
+    if (sourceKind !== 'pdf' && sourceKind !== 'docx') {
+      res.status(400).json({
+        success: false,
+        error: 'Invalid sourceKind. Expected "pdf" or "docx".',
+      });
+      return;
+    }
+
+    const ai = getGeminiClient();
+
+    const extractionInstructions = `Analyze the provided security assessment / VAPT report ("${rawFileName}") and extract a reusable, editable report template configuration.
+
+Allowed section IDs (use each at most once, ordered exactly as they appear in the document):
+- "cover": Cover Page & Metadata Table
+- "doc-control": Document Control & Revision History
+- "exec-summary": Executive Summary & Risk Posture
+- "methodology": Testing Methodology & Approach
+- "scope": Target Scope & Asset Inventory
+- "compliance": Compliance & Regulatory Mapping
+- "summary-table": Vulnerability Summary Table
+- "findings": Detailed Technical Findings
+- "retest-closure": Retest History & Closure Attestation
+
+Available merge tokens you may use in reusable boilerplate where client- or audit-specific values appeared (do NOT keep real client names, dates, or specific vulnerability counts from the sample report):
+{{client_name}}, {{client_industry}}, {{audit_title}}, {{assessment_type}}, {{total_findings}}, {{open_findings}}, {{closed_findings}}, {{closure_rate}}, {{retest_iteration}}, {{report_version}}, {{firm_name}}, {{lead_auditor}}, {{audit_date}}
+
+Rules:
+1. "name": Short, reusable template name inferred from the report style (max 60 chars, without client name).
+2. "description": 1 concise sentence summarizing the template structure and purpose.
+3. "category": Strictly one of "Formal VAPT", "Draft", "Closure Certificate", "Executive Brief", or "Compliance Annex".
+4. "includeDraftWatermark": true only if the report is marked Draft / Working Draft.
+5. "includePoCImages": true if the report contains screenshots / PoC evidence appendices.
+6. "complianceTags": Array of up to 8 short framework tags referenced (e.g. "OWASP", "CVSS v3.1", "PCI-DSS v4.0", "ISO 27001:2022", "CERT-In", "NIST 800-53", "SOC 2", "CWE / MITRE").
+7. "sections": Ordered list of detected sections. For each section set "enabled": true if present in the report, keep its concise title, and rewrite its opening intro text as clean reusable boilerplate using merge tokens where appropriate. Omit or mark enabled: false for sections clearly absent from the report.`;
+
+    const input: Array<
+      | { type: 'document'; mime_type: 'application/pdf'; data: string }
+      | { type: 'text'; text: string }
+    > = [];
+
+    if (sourceKind === 'pdf') {
+      if (typeof body.pdfBase64 !== 'string' || body.pdfBase64.length === 0) {
+        res.status(400).json({
+          success: false,
+          error: 'Missing PDF file payload.',
+        });
+        return;
+      }
+      if (body.pdfBase64.length > MAX_PDF_BASE64_CHARS) {
+        res.status(413).json({
+          success: false,
+          error: 'PDF exceeds the 20 MB upload limit.',
+        });
+        return;
+      }
+      if (!/^[A-Za-z0-9+/=\s]+$/.test(body.pdfBase64)) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid base64 encoding for PDF upload.',
+        });
+        return;
+      }
+      input.push({
+        type: 'document',
+        mime_type: 'application/pdf',
+        data: body.pdfBase64.replace(/\s+/g, ''),
+      });
+      input.push({ type: 'text', text: extractionInstructions });
+    } else {
+      if (
+        typeof body.outlineText !== 'string' ||
+        body.outlineText.trim().length < 10
+      ) {
+        res.status(400).json({
+          success: false,
+          error: 'The uploaded DOCX contained insufficient readable text to extract.',
+        });
+        return;
+      }
+      const trimmedOutline = body.outlineText.trim().slice(0, MAX_DOCX_OUTLINE_CHARS);
+      input.push({
+        type: 'text',
+        text: `${extractionInstructions}\n\n--- EXTRACTED DOCX OUTLINE ---\n${trimmedOutline}`,
+      });
+    }
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'You extract reusable cybersecurity VAPT report templates as clean JSON adhering strictly to the provided schema. Never copy sensitive client names or secrets into boilerplate; generalize them using merge tokens.',
+      input,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            description: { type: 'string' },
+            category: {
+              type: 'string',
+              enum: [...TEMPLATE_CATEGORIES],
+            },
+            includeDraftWatermark: { type: 'boolean' },
+            includePoCImages: { type: 'boolean' },
+            complianceTags: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            sections: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                    enum: [...TEMPLATE_SECTION_IDS],
+                  },
+                  title: { type: 'string' },
+                  enabled: { type: 'boolean' },
+                  boilerplate: { type: 'string' },
+                },
+                required: ['id', 'title', 'enabled', 'boilerplate'],
+              },
+            },
+          },
+          required: [
+            'name',
+            'description',
+            'category',
+            'includeDraftWatermark',
+            'includePoCImages',
+            'sections',
+          ],
+        },
+      },
+    });
+
+    const rawText = interaction.output_text?.trim();
+    if (!rawText) {
+      res.status(502).json({
+        success: false,
+        error: 'The AI extractor returned an empty response. Please try again.',
+      });
+      return;
+    }
+
+    const parsed = JSON.parse(rawText);
+    res.json({ success: true, template: parsed });
+  } catch (error: unknown) {
+    const errMsg =
+      error instanceof Error
+        ? error.message
+        : 'Failed to extract template from uploaded document.';
+    console.error('Template Extraction Error:', errMsg);
+    const status =
+      /GEMINI_API_KEY|PERMISSION_DENIED|API_KEY_INVALID/i.test(errMsg)
+        ? 400
+        : /RESOURCE_EXHAUSTED|429/i.test(errMsg)
+        ? 429
+        : 500;
+    res.status(status).json({
+      success: false,
+      error: errMsg,
+    });
+  }
+});
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

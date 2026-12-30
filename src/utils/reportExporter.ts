@@ -23,9 +23,11 @@ import {
   BrandingSettings,
   Finding,
   PoCEvidence,
+  ReportTemplate,
   SeverityLevel,
 } from '../types/vapt';
 import { computeClosureReadiness, getContextualOwaspLabel } from './cvss';
+import { buildTemplateTokenMap, resolveTemplateTokens } from './reportTemplates';
 
 import { SEVERITY_HEX } from './severityColors';
 
@@ -261,7 +263,8 @@ export async function generateWordReportDocx(
   audit: Audit,
   client: ClientOrganization,
   branding: BrandingSettings,
-  templateType: WordTemplateType
+  templateType: WordTemplateType,
+  customTemplate?: ReportTemplate
 ): Promise<void> {
   const readiness = computeClosureReadiness(
     audit.findings,
@@ -281,6 +284,682 @@ export async function generateWordReportDocx(
   }
 
   const children: (Paragraph | Table)[] = [];
+
+  if (customTemplate) {
+    const tokenMap = buildTemplateTokenMap(audit, client, branding, today);
+    const activeSections = customTemplate.sections.filter((s) => s.enabled);
+    const isDraftMode =
+      customTemplate.includeDraftWatermark ||
+      customTemplate.category === 'Draft';
+    const isClosureMode = customTemplate.category === 'Closure Certificate';
+    const includePoCs = customTemplate.includePoCImages;
+
+    let headingIndex = 1;
+    const nextHeading = (title: string): Paragraph =>
+      new Paragraph({
+        heading: HeadingLevel.HEADING_1,
+        spacing: { before: 320, after: 140 },
+        children: [
+          new TextRun({ text: `${headingIndex++}. ${title}`, bold: true }),
+        ],
+      });
+
+    const boilerplatePara = (raw: string): Paragraph | null => {
+      const resolved = resolveTemplateTokens(raw, tokenMap).trim();
+      if (!resolved) return null;
+      return new Paragraph({
+        spacing: { before: 40, after: 140 },
+        children: [
+          new TextRun({ text: resolved, size: 21, color: '334155' }),
+        ],
+      });
+    };
+
+    for (const sec of activeSections) {
+      if (sec.id === 'cover') {
+        if (isDraftMode) {
+          children.push(
+            new Paragraph({
+              spacing: { before: 200, after: 200 },
+              children: [
+                new TextRun({
+                  text: ' [ DRAFT — WORKING REVIEW DOCUMENT ONLY ] ',
+                  bold: true,
+                  color: 'FFFFFF',
+                  shading: {
+                    type: ShadingType.CLEAR,
+                    fill: 'B45309',
+                    color: 'auto',
+                  },
+                  size: 26,
+                }),
+              ],
+            })
+          );
+        } else if (isClosureMode) {
+          children.push(
+            new Paragraph({
+              spacing: { before: 200, after: 200 },
+              children: [
+                new TextRun({
+                  text: ' [ CONFIRMATORY VULNERABILITY CLOSURE & CLEARANCE REPORT ] ',
+                  bold: true,
+                  color: 'FFFFFF',
+                  shading: {
+                    type: ShadingType.CLEAR,
+                    fill: '15803D',
+                    color: 'auto',
+                  },
+                  size: 24,
+                }),
+              ],
+            })
+          );
+        } else {
+          children.push(
+            new Paragraph({
+              spacing: { before: 200, after: 200 },
+              children: [
+                new TextRun({
+                  text: ` ${branding.documentClassification} `,
+                  bold: true,
+                  color: 'FFFFFF',
+                  shading: {
+                    type: ShadingType.CLEAR,
+                    fill: '0F172A',
+                    color: 'auto',
+                  },
+                  size: 22,
+                }),
+              ],
+            })
+          );
+        }
+
+        children.push(
+          new Paragraph({
+            spacing: { before: 360, after: 100 },
+            children: [
+              new TextRun({
+                text: branding.auditFirmName.toUpperCase(),
+                bold: true,
+                color: '475569',
+                size: 24,
+              }),
+            ],
+          }),
+          new Paragraph({
+            spacing: { before: 80, after: 180 },
+            children: [
+              new TextRun({
+                text: `${customTemplate.name}: ${audit.title}`,
+                bold: true,
+                color: '0F172A',
+                size: 42,
+              }),
+            ],
+          }),
+          new Paragraph({
+            spacing: { before: 60, after: 180 },
+            children: [
+              new TextRun({
+                text: `Prepared for: ${client.name} (${client.industry})`,
+                bold: true,
+                color: '334155',
+                size: 26,
+              }),
+            ],
+          })
+        );
+
+        const coverNote = boilerplatePara(sec.boilerplate);
+        if (coverNote) children.push(coverNote);
+
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: [
+              new TableRow({
+                children: [
+                  makeCell('Client Organization', { bold: true, fillHex: 'F1F5F9', widthPct: 35 }),
+                  makeCell(`${client.name} — ${client.headquarters}`, { widthPct: 65 }),
+                ],
+              }),
+              new TableRow({
+                children: [
+                  makeCell('Assessment Title & Type', { bold: true, fillHex: 'F1F5F9' }),
+                  makeCell(`${audit.title} (${audit.assessmentType})`),
+                ],
+              }),
+              new TableRow({
+                children: [
+                  makeCell('Template & Version', { bold: true, fillHex: 'F1F5F9' }),
+                  makeCell(`${customTemplate.name} (${customTemplate.category}) — ${audit.reportVersion}`),
+                ],
+              }),
+              new TableRow({
+                children: [
+                  makeCell('Lifecycle Stage', { bold: true, fillHex: 'F1F5F9' }),
+                  makeCell(
+                    `${audit.stage}${
+                      audit.currentIteration > 0
+                        ? ` — Retest Iteration #${audit.currentIteration}`
+                        : ' (Baseline Assessment)'
+                    }`
+                  ),
+                ],
+              }),
+              new TableRow({
+                children: [
+                  makeCell('Lead Security Auditor', { bold: true, fillHex: 'F1F5F9' }),
+                  makeCell(`${audit.leadAuditor} (Reviewed by: ${audit.reviewerName})`),
+                ],
+              }),
+              new TableRow({
+                children: [
+                  makeCell('Document Issue Date', { bold: true, fillHex: 'F1F5F9' }),
+                  makeCell(today),
+                ],
+              }),
+            ],
+          }),
+          new Paragraph({ children: [new PageBreak()] })
+        );
+      } else if (sec.id === 'doc-control') {
+        children.push(nextHeading(sec.title));
+        const bp = boilerplatePara(sec.boilerplate);
+        if (bp) children.push(bp);
+
+        const revisionRows: TableRow[] = [
+          new TableRow({
+            children: [
+              makeCell('Version', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 16 }),
+              makeCell('Date', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 19 }),
+              makeCell('Author', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 25 }),
+              makeCell('Milestone Description', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 40 }),
+            ],
+          }),
+          new TableRow({
+            children: [
+              makeCell('v1.0'),
+              makeCell(audit.stage1DeliveryDate || audit.startDate),
+              makeCell(audit.leadAuditor),
+              makeCell('Stage 1 Initial VAPT Assessment Report & Baseline Tracker'),
+            ],
+          }),
+        ];
+        for (const iter of audit.iterations) {
+          revisionRows.push(
+            new TableRow({
+              children: [
+                makeCell(`v2.${iter.iterationNumber}`),
+                makeCell(iter.completedAt || iter.startedAt),
+                makeCell(iter.leadTester),
+                makeCell(`${iter.title}: ${iter.notes}`),
+              ],
+            })
+          );
+        }
+        if (isClosureMode) {
+          revisionRows.push(
+            new TableRow({
+              children: [
+                makeCell('v3.0-CLOSURE', { bold: true }),
+                makeCell(audit.closureDate || today, { bold: true }),
+                makeCell(branding.signatoryName, { bold: true }),
+                makeCell('Confirmatory Closure Verification Issued', { bold: true }),
+              ],
+            })
+          );
+        }
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: revisionRows,
+          })
+        );
+      } else if (sec.id === 'exec-summary') {
+        children.push(nextHeading(sec.title));
+        const bp = boilerplatePara(sec.boilerplate);
+        if (bp) children.push(bp);
+        if (audit.executiveSummaryText?.trim()) {
+          children.push(
+            new Paragraph({
+              spacing: { before: 40, after: 160 },
+              children: [
+                new TextRun({ text: audit.executiveSummaryText, size: 21 }),
+              ],
+            })
+          );
+        }
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: [
+              new TableRow({
+                children: [
+                  makeCell('Critical', { bold: true, fillHex: SEVERITY_HEX.Critical, colorHex: 'FFFFFF' }),
+                  makeCell('High', { bold: true, fillHex: SEVERITY_HEX.High, colorHex: 'FFFFFF' }),
+                  makeCell('Medium', { bold: true, fillHex: SEVERITY_HEX.Medium, colorHex: 'FFFFFF' }),
+                  makeCell('Low', { bold: true, fillHex: SEVERITY_HEX.Low, colorHex: 'FFFFFF' }),
+                  makeCell('Info', { bold: true, fillHex: SEVERITY_HEX.Info, colorHex: 'FFFFFF' }),
+                  makeCell('Closure Progress', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF' }),
+                ],
+              }),
+              new TableRow({
+                children: [
+                  makeCell(`${severityCounts.Critical}`, { bold: true }),
+                  makeCell(`${severityCounts.High}`, { bold: true }),
+                  makeCell(`${severityCounts.Medium}`, { bold: true }),
+                  makeCell(`${severityCounts.Low}`, { bold: true }),
+                  makeCell(`${severityCounts.Info}`, { bold: true }),
+                  makeCell(
+                    `${readiness.closedCount} / ${readiness.total} Closed (${readiness.percentage}%)`,
+                    { bold: true }
+                  ),
+                ],
+              }),
+            ],
+          })
+        );
+      } else if (sec.id === 'methodology') {
+        children.push(nextHeading(sec.title));
+        const bp = boilerplatePara(sec.boilerplate);
+        if (bp) children.push(bp);
+        if (audit.methodologySummary?.trim()) {
+          children.push(
+            new Paragraph({
+              spacing: { before: 40, after: 140 },
+              children: [
+                new TextRun({ text: audit.methodologySummary, size: 20, color: '334155' }),
+              ],
+            })
+          );
+        }
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: [
+              new TableRow({
+                children: [
+                  makeCell('Critical (9.0–10.0)', { bold: true, fillHex: SEVERITY_HEX.Critical, colorHex: 'FFFFFF' }),
+                  makeCell('High (7.0–8.9)', { bold: true, fillHex: SEVERITY_HEX.High, colorHex: 'FFFFFF' }),
+                  makeCell('Medium (4.0–6.9)', { bold: true, fillHex: SEVERITY_HEX.Medium, colorHex: 'FFFFFF' }),
+                  makeCell('Low (0.1–3.9)', { bold: true, fillHex: SEVERITY_HEX.Low, colorHex: 'FFFFFF' }),
+                  makeCell('Info (0.0)', { bold: true, fillHex: SEVERITY_HEX.Info, colorHex: 'FFFFFF' }),
+                ],
+              }),
+            ],
+          })
+        );
+      } else if (sec.id === 'scope') {
+        children.push(nextHeading(sec.title));
+        const bp = boilerplatePara(sec.boilerplate);
+        if (bp) children.push(bp);
+        const scopeRows: TableRow[] = [
+          new TableRow({
+            children: [
+              makeCell('Identifier', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 40 }),
+              makeCell('Type', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 22 }),
+              makeCell('Environment', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 18 }),
+              makeCell('Criticality', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 20 }),
+            ],
+          }),
+        ];
+        for (const asset of audit.scopeAssets.slice(0, 50)) {
+          scopeRows.push(
+            new TableRow({
+              children: [
+                makeCell(asset.identifier),
+                makeCell(asset.assetType),
+                makeCell(asset.environment),
+                makeCell(asset.criticality),
+              ],
+            })
+          );
+        }
+        if (audit.scopeAssets.length === 0) {
+          scopeRows.push(
+            new TableRow({
+              children: [
+                makeCell('No explicit scope assets recorded', { colorHex: '64748B' }),
+                makeCell('—'),
+                makeCell('—'),
+                makeCell('—'),
+              ],
+            })
+          );
+        }
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: scopeRows,
+          })
+        );
+      } else if (sec.id === 'compliance') {
+        children.push(nextHeading(sec.title));
+        const bp = boilerplatePara(sec.boilerplate);
+        if (bp) children.push(bp);
+        const s = audit.complianceSettings;
+        const enabledStandards = [
+          s.cvss ? 'CVSS v3.1 / v4.0' : null,
+          s.owasp ? getContextualOwaspLabel(audit.assessmentType) : null,
+          s.cweMitre ? 'CWE / CVE / MITRE ATT&CK' : null,
+          s.certIn ? 'CERT-In Directives' : null,
+          s.iso27001 ? 'ISO/IEC 27001:2022' : null,
+          s.pciDss ? 'PCI-DSS v4.0' : null,
+          s.nist80053 ? 'NIST SP 800-53' : null,
+          s.soc2 ? 'SOC 2 Trust Criteria' : null,
+        ].filter(Boolean) as string[];
+        children.push(
+          new Paragraph({
+            spacing: { before: 40, after: 140 },
+            children: [
+              new TextRun({
+                text: `Active Standards: ${enabledStandards.join(' · ') || 'Standard CVSS'}`,
+                bold: true,
+                size: 20,
+                color: '0F172A',
+              }),
+            ],
+          })
+        );
+      } else if (sec.id === 'summary-table') {
+        children.push(nextHeading(sec.title));
+        const bp = boilerplatePara(sec.boilerplate);
+        if (bp) children.push(bp);
+        const summaryHeader = new TableRow({
+          children: [
+            makeCell('ID', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 12 }),
+            makeCell('Vulnerability Title', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 33 }),
+            makeCell('Target Asset', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 20 }),
+            makeCell('Severity', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 13 }),
+            makeCell('Retests', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 10 }),
+            makeCell('Status', { bold: true, fillHex: '0F172A', colorHex: 'FFFFFF', widthPct: 12 }),
+          ],
+        });
+        const sRows = audit.findings.map(
+          (f) =>
+            new TableRow({
+              children: [
+                makeCell(f.findingCode, { bold: true }),
+                makeCell(f.title),
+                makeCell(
+                  f.affectedHosts.length > 1
+                    ? `${f.assetName} (${f.affectedHosts.length} hosts)`
+                    : f.assetName
+                ),
+                makeCell(`${f.severity} (${f.cvssScore.toFixed(1)})`, {
+                  bold: true,
+                  colorHex: severityColorHex(f.severity),
+                }),
+                makeCell(`${f.retestHistory.length}`),
+                makeCell(f.currentStatus, {
+                  bold: true,
+                  colorHex: f.currentStatus === 'Closed' ? '15803D' : 'B45309',
+                }),
+              ],
+            })
+        );
+        children.push(
+          new Table({
+            width: { size: 100, type: WidthType.PERCENTAGE },
+            rows: [summaryHeader, ...sRows],
+          })
+        );
+      } else if (sec.id === 'findings') {
+        const currentNum = headingIndex;
+        children.push(nextHeading(sec.title));
+        const bp = boilerplatePara(sec.boilerplate);
+        if (bp) children.push(bp);
+
+        for (let i = 0; i < audit.findings.length; i++) {
+          const f = audit.findings[i];
+          const compLines = buildComplianceSummaryLines(f, audit);
+          children.push(
+            new Paragraph({
+              heading: HeadingLevel.HEADING_2,
+              spacing: { before: 240, after: 100 },
+              children: [
+                new TextRun({
+                  text: `${currentNum}.${i + 1} [${f.findingCode}] ${f.title}`,
+                  bold: true,
+                  color: '0F172A',
+                }),
+              ],
+            }),
+            new Table({
+              width: { size: 100, type: WidthType.PERCENTAGE },
+              rows: [
+                new TableRow({
+                  children: [
+                    makeCell('Severity & CVSS', { bold: true, fillHex: 'F8FAFC', widthPct: 25 }),
+                    makeCell(
+                      `${f.severity.toUpperCase()} — CVSS v${f.cvssVersion}: ${f.cvssScore.toFixed(1)} (${f.cvssVector})`,
+                      { bold: true, colorHex: severityColorHex(f.severity), widthPct: 75 }
+                    ),
+                  ],
+                }),
+                new TableRow({
+                  children: [
+                    makeCell('Status Progression', { bold: true, fillHex: 'F8FAFC' }),
+                    makeCell(`Stage 1: ${f.stage1Status} → Current: ${f.currentStatus}`, { bold: true }),
+                  ],
+                }),
+                new TableRow({
+                  children: [
+                    makeCell('Compliance', { bold: true, fillHex: 'F8FAFC' }),
+                    makeCell(compLines.join(' | ')),
+                  ],
+                }),
+              ],
+            }),
+            new Paragraph({
+              spacing: { before: 120, after: 40 },
+              children: [new TextRun({ text: 'Technical Description', bold: true, size: 21 })],
+            }),
+            new Paragraph({
+              spacing: { before: 20, after: 100 },
+              children: [new TextRun({ text: f.description, size: 20 })],
+            }),
+            new Paragraph({
+              spacing: { before: 80, after: 40 },
+              children: [new TextRun({ text: 'Business Impact', bold: true, size: 21 })],
+            }),
+            new Paragraph({
+              spacing: { before: 20, after: 100 },
+              children: [new TextRun({ text: f.businessImpact, size: 20 })],
+            }),
+            new Paragraph({
+              spacing: { before: 80, after: 40 },
+              children: [new TextRun({ text: 'Recommended Remediation', bold: true, size: 21 })],
+            }),
+            new Paragraph({
+              spacing: { before: 20, after: 120 },
+              children: [new TextRun({ text: f.remediation, size: 20 })],
+            })
+          );
+
+          if (includePoCs && f.pocs && f.pocs.length > 0) {
+            for (const poc of f.pocs) {
+              const pngBytes = await dataUrlToPngUint8Array(poc);
+              if (pngBytes) {
+                children.push(
+                  new Paragraph({
+                    spacing: { before: 60, after: 30 },
+                    children: [
+                      new ImageRun({
+                        data: pngBytes,
+                        transformation: { width: 490, height: 200 },
+                        type: 'png',
+                      }),
+                    ],
+                  })
+                );
+              }
+              children.push(
+                new Paragraph({
+                  spacing: { before: 10, after: 100 },
+                  children: [
+                    new TextRun({
+                      text: `Figure: ${poc.caption}`,
+                      italics: true,
+                      color: '475569',
+                      size: 18,
+                    }),
+                  ],
+                })
+              );
+            }
+          }
+        }
+      } else if (sec.id === 'retest-closure') {
+        children.push(nextHeading(sec.title));
+        const bp = boilerplatePara(sec.boilerplate);
+        if (bp) children.push(bp);
+
+        if (isClosureMode) {
+          const certId = `CERT-${audit.id.toUpperCase().slice(0, 12)}-${today.replace(/-/g, '')}`;
+          children.push(
+            new Table({
+              width: { size: 100, type: WidthType.PERCENTAGE },
+              rows: [
+                new TableRow({
+                  children: [
+                    makeCell('Certificate No.', { bold: true, fillHex: 'F1F5F9', widthPct: 35 }),
+                    makeCell(certId, { bold: true, colorHex: '15803D', widthPct: 65 }),
+                  ],
+                }),
+                new TableRow({
+                  children: [
+                    makeCell('Verified Remediation Posture', { bold: true, fillHex: 'F1F5F9' }),
+                    makeCell(
+                      `${readiness.closedCount}/${readiness.total} Closed (${readiness.percentage}%) across ${audit.iterations.length} Retest Cycle(s)`,
+                      { bold: true, colorHex: '15803D' }
+                    ),
+                  ],
+                }),
+                new TableRow({
+                  children: [
+                    makeCell('Authorized Signatory', { bold: true, fillHex: 'F1F5F9' }),
+                    makeCell(`${branding.signatoryName} — ${branding.signatoryTitle}`, { bold: true }),
+                  ],
+                }),
+                new TableRow({
+                  children: [
+                    makeCell('Practice Reference', { bold: true, fillHex: 'F1F5F9' }),
+                    makeCell(branding.certInEmpanelledId),
+                  ],
+                }),
+              ],
+            })
+          );
+        } else {
+          for (const iter of audit.iterations) {
+            children.push(
+              new Paragraph({
+                spacing: { before: 60, after: 60 },
+                children: [
+                  new TextRun({
+                    text: `• ${iter.title} (${iter.completedAt || iter.startedAt}) — ${iter.leadTester}: ${iter.notes}`,
+                    size: 20,
+                  }),
+                ],
+              })
+            );
+          }
+          if (audit.iterations.length === 0) {
+            children.push(
+              new Paragraph({
+                spacing: { before: 40, after: 100 },
+                children: [
+                  new TextRun({
+                    text: 'No Stage 2 retesting iterations have been recorded yet.',
+                    italics: true,
+                    color: '64748B',
+                    size: 20,
+                  }),
+                ],
+              })
+            );
+          }
+        }
+      }
+    }
+
+    const customDoc = new Document({
+      sections: [
+        {
+          headers: {
+            default: new Header({
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.RIGHT,
+                  children: [
+                    new TextRun({
+                      text: isDraftMode
+                        ? `DRAFT — FOR REVIEW ONLY | ${client.name} — ${audit.title}`
+                        : `${branding.documentClassification} | ${client.name} — ${audit.title}`,
+                      size: 16,
+                      color: '64748B',
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          },
+          footers: {
+            default: new Footer({
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  children: [
+                    new TextRun({
+                      text: branding.confidentialityFooter,
+                      size: 16,
+                      color: '64748B',
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          },
+          children:
+            children.length > 0
+              ? children
+              : [
+                  new Paragraph({
+                    children: [
+                      new TextRun({
+                        text: `${customTemplate.name} — No sections enabled.`,
+                      }),
+                    ],
+                  }),
+                ],
+        },
+      ],
+    });
+
+    const blob = await Packer.toBlob(customDoc);
+    const safeTitle = audit.title.replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const safeTpl = customTemplate.name
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .slice(0, 32);
+    const snapshotTag = audit.reportVersion.includes('SNAPSHOT')
+      ? `_Retest${audit.currentIteration}_SNAPSHOT`
+      : '';
+    const filename = `${client.name.replace(/[^a-zA-Z0-9]+/g, '_')}_${safeTitle}_${safeTpl}${snapshotTag}_${today}.docx`;
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    return;
+  }
 
   // =========================================================================
   // 1. COVER PAGE (Custom tailored per Template Type)
@@ -1036,7 +1715,10 @@ export async function generateWordReportDocx(
 
   const blob = await Packer.toBlob(doc);
   const safeTitle = audit.title.replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const filename = `${client.name.replace(/[^a-zA-Z0-9]+/g, '_')}_${safeTitle}_${templateType.toUpperCase()}_${today}.docx`;
+  const snapshotTag = audit.reportVersion.includes('SNAPSHOT')
+    ? `_Retest${audit.currentIteration}_SNAPSHOT`
+    : '';
+  const filename = `${client.name.replace(/[^a-zA-Z0-9]+/g, '_')}_${safeTitle}_${templateType.toUpperCase()}${snapshotTag}_${today}.docx`;
 
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -1294,7 +1976,8 @@ export function generateExcelTrackerXlsx(
 
   const today = new Date().toISOString().slice(0, 10);
   const safeTitle = audit.title.replace(/[^a-zA-Z0-9_-]+/g, '_');
-  const filename = `${client.name.replace(/[^a-zA-Z0-9]+/g, '_')}_${safeTitle}_Tracker_Iter${audit.currentIteration}_${today}.xlsx`;
+  const snapshotTag = audit.reportVersion.includes('SNAPSHOT') ? '_SNAPSHOT' : '';
+  const filename = `${client.name.replace(/[^a-zA-Z0-9]+/g, '_')}_${safeTitle}_Tracker_Iter${audit.currentIteration}${snapshotTag}_${today}.xlsx`;
 
   XLSX.writeFile(wb, filename);
 }

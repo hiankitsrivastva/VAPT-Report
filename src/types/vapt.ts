@@ -203,9 +203,51 @@ export interface ReusableLibraryItem {
   compliance: ComplianceMapping;
 }
 
+export type ReportTemplateCategory =
+  | 'Formal VAPT'
+  | 'Draft'
+  | 'Closure Certificate'
+  | 'Executive Brief'
+  | 'Compliance Annex';
+
+export type ReportSectionId =
+  | 'cover'
+  | 'doc-control'
+  | 'exec-summary'
+  | 'methodology'
+  | 'scope'
+  | 'compliance'
+  | 'summary-table'
+  | 'findings'
+  | 'retest-closure';
+
+export interface ReportTemplateSection {
+  id: ReportSectionId;
+  title: string;
+  enabled: boolean;
+  boilerplate: string;
+}
+
+export interface ReportTemplate {
+  id: string;
+  name: string;
+  description: string;
+  category: ReportTemplateCategory;
+  isBuiltIn: boolean;
+  isDefault?: boolean;
+  includeDraftWatermark: boolean;
+  includePoCImages: boolean;
+  complianceTags: string[];
+  estimatedPages: number;
+  updatedAt: string;
+  sections: ReportTemplateSection[];
+}
+
 export interface VAPTWorkspaceState {
   clients: ClientOrganization[];
   audits: Audit[];
   branding: BrandingSettings;
   library: ReusableLibraryItem[];
+  pinnedClientIds?: string[];
+  reportTemplates?: ReportTemplate[];
 }

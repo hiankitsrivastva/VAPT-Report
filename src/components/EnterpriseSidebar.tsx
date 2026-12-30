@@ -1,15 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   LayoutDashboard,
-  ShieldAlert,
-  FolderUp,
-  RefreshCw,
-  Server,
-  CheckSquare,
-  FileText,
+  Building2,
   BookOpen,
   Sliders,
-  Building2,
   ChevronDown,
   ChevronRight,
   Plus,
@@ -18,12 +12,18 @@ import {
   RotateCcw,
   Search,
   ExternalLink,
-  Award,
   X,
-  UserCheck,
   PanelLeftClose,
   PanelLeftOpen,
-  Command,
+  ShieldAlert,
+  FolderUp,
+  RefreshCw,
+  Server,
+  CheckSquare,
+  FileText,
+  Award,
+  Star,
+  ArrowRight,
 } from 'lucide-react';
 import {
   ClientOrganization,
@@ -32,7 +32,13 @@ import {
 } from '../types/vapt';
 import { computeClosureReadiness } from '../utils/cvss';
 
-export type MainSection = 'portfolio' | 'audit' | 'library' | 'branding';
+export type MainSection =
+  | 'portfolio'
+  | 'clients'
+  | 'audit'
+  | 'library'
+  | 'templates'
+  | 'branding';
 export type AuditTab =
   | 'findings'
   | 'importer'
@@ -47,9 +53,11 @@ interface EnterpriseSidebarProps {
   branding: BrandingSettings;
   activeClient: ClientOrganization | undefined;
   activeAudit: Audit | undefined;
+  pinnedClientIds: string[];
   mainSection: MainSection;
   auditTab: AuditTab;
   libraryCount: number;
+  templateCount: number;
   mobileOpen: boolean;
   collapsed: boolean;
   onToggleCollapse: () => void;
@@ -66,14 +74,20 @@ interface EnterpriseSidebarProps {
   onResetSeedData: () => void;
 }
 
+const MAX_INLINE_CLIENTS_IDLE = 6;
+const MAX_INLINE_CLIENTS_SEARCH = 10;
+
 export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
   clients,
   audits,
   branding,
+  activeClient,
   activeAudit,
+  pinnedClientIds,
   mainSection,
   auditTab,
   libraryCount,
+  templateCount,
   mobileOpen,
   collapsed,
   onToggleCollapse,
@@ -93,7 +107,13 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
   const [expandedClients, setExpandedClients] = useState<Record<string, boolean>>(
     () => {
       const init: Record<string, boolean> = {};
-      for (const c of clients) init[c.id] = true;
+      if (clients.length <= MAX_INLINE_CLIENTS_IDLE) {
+        for (const c of clients) init[c.id] = true;
+      } else if (activeClient?.id) {
+        init[activeClient.id] = true;
+      } else if (clients[0]?.id) {
+        init[clients[0].id] = true;
+      }
       return init;
     }
   );
@@ -109,13 +129,6 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
     ? activeAudit.findings.filter((f) => f.clientRetestRequest?.pending).length
     : 0;
 
-  const activeAuditReadiness = activeAudit
-    ? computeClosureReadiness(
-        activeAudit.findings,
-        activeAudit.riskAcceptedOverride
-      )
-    : null;
-
   const auditNavItems: {
     id: AuditTab;
     label: string;
@@ -126,67 +139,118 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
     ? [
         {
           id: 'findings',
-          label: 'Findings & AI Writeup',
+          label: 'Findings',
           icon: ShieldAlert,
           counter: activeAudit.findings.length,
         },
         {
           id: 'importer',
-          label: 'PoC Folder & ZIP Importer',
+          label: 'PoC Import',
           icon: FolderUp,
         },
         {
           id: 'retesting',
-          label: 'Stage 2 Retesting Loop',
+          label: 'Retesting',
           icon: RefreshCw,
           counter:
             pendingRetestCount > 0
-              ? `${pendingRetestCount} Req`
-              : `Iter #${activeAudit.currentIteration}`,
+              ? `${pendingRetestCount} req`
+              : `#${activeAudit.currentIteration}`,
           highlight: pendingRetestCount > 0,
         },
         {
           id: 'scope',
-          label: 'Scope & Asset Inventory',
+          label: 'Scope & Assets',
           icon: Server,
           counter: activeAudit.scopeAssets.length,
         },
         {
           id: 'compliance',
-          label: 'Scoring & Compliance',
+          label: 'Compliance',
           icon: CheckSquare,
           counter: Object.values(activeAudit.complianceSettings).filter(Boolean)
             .length,
         },
         {
           id: 'deliverables',
-          label: '3 Word & Excel Reports',
+          label: 'Reports',
           icon: FileText,
-          counter: activeAuditReadiness?.isReadyForClosure ? 'Ready' : undefined,
         },
       ]
     : [];
 
-  const filteredClients = clients.filter((c) => {
-    if (!sidebarSearch.trim()) return true;
-    const q = sidebarSearch.toLowerCase();
-    const clientMatch = c.name.toLowerCase().includes(q);
-    const auditMatch = audits
-      .filter((a) => a.clientId === c.id)
-      .some((a) => a.title.toLowerCase().includes(q));
-    return clientMatch || auditMatch;
-  });
+  const auditsByClient = useMemo(() => {
+    const map = new Map<string, Audit[]>();
+    for (const a of audits) {
+      const list = map.get(a.clientId);
+      if (list) list.push(a);
+      else map.set(a.clientId, [a]);
+    }
+    return map;
+  }, [audits]);
+
+  const pinnedSet = useMemo(() => new Set(pinnedClientIds), [pinnedClientIds]);
+
+  const { visibleClients, totalMatchingClients, isCapped } = useMemo(() => {
+    const q = sidebarSearch.trim().toLowerCase();
+    if (q) {
+      const matches = clients.filter((c) => {
+        if (c.name.toLowerCase().includes(q)) return true;
+        if (c.industry.toLowerCase().includes(q)) return true;
+        const cAudits = auditsByClient.get(c.id) || [];
+        return cAudits.some((a) => a.title.toLowerCase().includes(q));
+      });
+      return {
+        visibleClients: matches.slice(0, MAX_INLINE_CLIENTS_SEARCH),
+        totalMatchingClients: matches.length,
+        isCapped: matches.length > MAX_INLINE_CLIENTS_SEARCH,
+      };
+    }
+
+    if (clients.length <= MAX_INLINE_CLIENTS_IDLE) {
+      return {
+        visibleClients: clients,
+        totalMatchingClients: clients.length,
+        isCapped: false,
+      };
+    }
+
+    // Prioritize pinned -> active client -> remaining clients up to cap
+    const seen = new Set<string>();
+    const ordered: ClientOrganization[] = [];
+    for (const c of clients) {
+      if (pinnedSet.has(c.id) && !seen.has(c.id)) {
+        seen.add(c.id);
+        ordered.push(c);
+      }
+    }
+    if (activeClient && !seen.has(activeClient.id)) {
+      seen.add(activeClient.id);
+      ordered.push(activeClient);
+    }
+    for (const c of clients) {
+      if (ordered.length >= MAX_INLINE_CLIENTS_IDLE) break;
+      if (!seen.has(c.id)) {
+        seen.add(c.id);
+        ordered.push(c);
+      }
+    }
+    return {
+      visibleClients: ordered,
+      totalMatchingClients: clients.length,
+      isCapped: clients.length > ordered.length,
+    };
+  }, [clients, auditsByClient, pinnedSet, activeClient, sidebarSearch]);
 
   // Compact Icon-Rail Desktop Sidebar (w-16)
   const collapsedSidebarContent = (
-    <div className="flex h-full w-16 flex-col items-center bg-slate-900 text-slate-200 select-none border-r border-slate-800 py-3">
-      {/* Brand Mark + Expand Rail Button */}
+    <div className="flex h-full w-16 flex-col items-center bg-white text-slate-700 select-none border-r border-slate-200 py-3">
       <button
         type="button"
         onClick={() => onSelectSection('portfolio')}
-        title="AegisVAPT Enterprise — Portfolio Command Center"
-        aria-label="AegisVAPT Enterprise Home"
-        className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-600 text-white font-display font-bold text-sm hover:bg-sky-500 transition-colors"
+        title="AegisVAPT"
+        aria-label="AegisVAPT Home"
+        className="flex h-8 w-8 items-center justify-center rounded-md bg-slate-900 text-white font-display font-bold text-xs hover:bg-slate-800 transition-colors"
       >
         AV
       </button>
@@ -194,9 +258,9 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
       <button
         type="button"
         onClick={onToggleCollapse}
-        title="Expand Sidebar Navigation"
+        title="Expand sidebar"
         aria-label="Expand sidebar navigation"
-        className="mt-3 rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white transition-colors"
+        className="mt-3 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
       >
         <PanelLeftOpen className="h-4 w-4" />
       </button>
@@ -204,63 +268,87 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
       <button
         type="button"
         onClick={onOpenCommandPalette}
-        title="Command Palette (Ctrl/Cmd + K)"
+        title="Search (Ctrl+K)"
         aria-label="Open command palette"
-        className="mt-1.5 rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-sky-300 transition-colors"
+        className="mt-1 rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
       >
         <Search className="h-4 w-4" />
       </button>
 
-      <div className="my-3 h-px w-8 bg-slate-800" />
+      <div className="my-3 h-px w-8 bg-slate-200" />
 
-      {/* Workspace Icons */}
-      <div className="flex flex-col items-center gap-1.5">
+      <div className="flex flex-col items-center gap-1">
         <button
           type="button"
           onClick={() => onSelectSection('portfolio')}
-          title="Portfolio Command Center"
-          aria-label="Portfolio Command Center"
-          className={`rounded-lg p-2.5 transition-colors ${
+          title="Portfolio"
+          aria-label="Portfolio"
+          className={`rounded-md p-2 transition-colors ${
             mainSection === 'portfolio'
-              ? 'bg-sky-600 text-white'
-              : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              ? 'bg-slate-900 text-white'
+              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
           }`}
         >
           <LayoutDashboard className="h-4 w-4" />
         </button>
         <button
           type="button"
+          onClick={() => onSelectSection('clients')}
+          title={`Clients (${clients.length})`}
+          aria-label="Clients Directory"
+          className={`rounded-md p-2 transition-colors ${
+            mainSection === 'clients'
+              ? 'bg-slate-900 text-white'
+              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <Building2 className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
           onClick={() => onSelectSection('library')}
-          title={`Vulnerability Knowledge Base (${libraryCount})`}
+          title={`Knowledge Base (${libraryCount})`}
           aria-label="Vulnerability Knowledge Base"
-          className={`rounded-lg p-2.5 transition-colors ${
+          className={`rounded-md p-2 transition-colors ${
             mainSection === 'library'
-              ? 'bg-sky-600 text-white'
-              : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              ? 'bg-slate-900 text-white'
+              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
           }`}
         >
           <BookOpen className="h-4 w-4" />
         </button>
         <button
           type="button"
+          onClick={() => onSelectSection('templates')}
+          title={`Report Templates (${templateCount})`}
+          aria-label="Report Template Studio"
+          className={`rounded-md p-2 transition-colors ${
+            mainSection === 'templates'
+              ? 'bg-slate-900 text-white'
+              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+          }`}
+        >
+          <FileText className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
           onClick={() => onSelectSection('branding')}
-          title="Report Branding & Signatory"
+          title="Branding"
           aria-label="Report Branding & Signatory"
-          className={`rounded-lg p-2.5 transition-colors ${
+          className={`rounded-md p-2 transition-colors ${
             mainSection === 'branding'
-              ? 'bg-sky-600 text-white'
-              : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              ? 'bg-slate-900 text-white'
+              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
           }`}
         >
           <Sliders className="h-4 w-4" />
         </button>
       </div>
 
-      {/* Active Audit Module Icons */}
       {activeAudit && (
         <>
-          <div className="my-3 h-px w-8 bg-slate-800" />
-          <div className="flex flex-col items-center gap-1.5 flex-1 overflow-y-auto">
+          <div className="my-3 h-px w-8 bg-slate-200" />
+          <div className="flex flex-col items-center gap-1 flex-1 overflow-y-auto">
             {auditNavItems.map((item) => {
               const Icon = item.icon;
               const isSelected =
@@ -273,12 +361,12 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
                     onSelectSection('audit');
                     onSelectAuditTab(item.id);
                   }}
-                  title={`${item.label}${item.counter !== undefined ? ` (${item.counter})` : ''}`}
+                  title={item.label}
                   aria-label={item.label}
-                  className={`relative rounded-lg p-2.5 transition-colors ${
+                  className={`rounded-md p-2 transition-colors ${
                     isSelected
-                      ? 'bg-slate-800 text-sky-400 ring-1 ring-sky-500/60'
-                      : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+                      ? 'bg-slate-100 text-slate-900'
+                      : 'text-slate-400 hover:bg-slate-100 hover:text-slate-900'
                   }`}
                 >
                   <Icon className="h-4 w-4" />
@@ -289,23 +377,22 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
         </>
       )}
 
-      {/* Footer Quick Actions */}
-      <div className="mt-auto flex flex-col items-center gap-1.5 pt-3 border-t border-slate-800 w-full">
+      <div className="mt-auto flex flex-col items-center gap-1 pt-3 border-t border-slate-200 w-full">
         <button
           type="button"
-          onClick={onOpenNewAuditModal.bind(null, undefined)}
-          title="Create New VAPT Audit"
+          onClick={() => onOpenNewAuditModal()}
+          title="New Engagement"
           aria-label="Create new VAPT audit"
-          className="rounded-lg p-2 text-sky-400 hover:bg-slate-800 hover:text-sky-300"
+          className="rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
         >
           <Plus className="h-4 w-4" />
         </button>
         <button
           type="button"
           onClick={onExportJson}
-          title="Export JSON Workspace Backup"
+          title="Export JSON Backup"
           aria-label="Export JSON backup"
-          className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white"
+          className="rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
         >
           <Download className="h-4 w-4" />
         </button>
@@ -313,39 +400,34 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
     </div>
   );
 
-  // Full Expanded Enterprise Sidebar (w-72)
+  // Clean Light Enterprise Sidebar (w-64)
   const expandedSidebarContent = (
-    <div className="flex h-full w-72 flex-col bg-slate-900 text-slate-200 select-none border-r border-slate-800">
-      {/* 1. Brand Identity Header */}
-      <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+    <div className="flex h-full w-64 flex-col bg-white text-slate-700 select-none border-r border-slate-200">
+      {/* 1. Minimal Brand Header */}
+      <div className="flex h-14 items-center justify-between px-4 border-b border-slate-100 shrink-0">
         <button
           type="button"
           onClick={() => {
             onSelectSection('portfolio');
             onCloseMobile();
           }}
-          className="flex items-center gap-3 text-left group min-w-0"
+          className="flex items-center gap-2.5 text-left min-w-0"
         >
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-600 text-white font-display font-bold text-sm shadow-xs group-hover:bg-sky-500 transition-colors shrink-0">
+          <div className="flex h-7 w-7 items-center justify-center rounded-md bg-slate-900 text-white font-display font-bold text-xs shrink-0">
             AV
           </div>
-          <div className="min-w-0">
-            <div className="font-display text-sm font-bold tracking-tight text-white truncate">
-              AegisVAPT Enterprise
-            </div>
-            <div className="font-mono text-[11px] text-slate-400 truncate">
-              {branding.certInEmpanelledId}
-            </div>
-          </div>
+          <span className="font-display text-sm font-bold tracking-tight text-slate-900 truncate">
+            AegisVAPT
+          </span>
         </button>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
             onClick={onToggleCollapse}
-            title="Collapse Sidebar to Icon Rail"
+            title="Collapse sidebar"
             aria-label="Collapse sidebar navigation"
-            className="hidden lg:inline-flex rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition-colors"
+            className="hidden lg:inline-flex rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-900 transition-colors"
           >
             <PanelLeftClose className="h-4 w-4" />
           </button>
@@ -355,52 +437,40 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
               type="button"
               onClick={onCloseMobile}
               aria-label="Close navigation menu"
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white lg:hidden"
+              className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-900 lg:hidden"
             >
-              <X className="h-5 w-5" />
+              <X className="h-4 w-4" />
             </button>
           )}
         </div>
       </div>
 
-      {/* 2. Quick Command Palette Launcher + Sidebar Filter */}
-      <div className="px-4 pt-3 pb-2 space-y-2">
+      {/* 2. Sleek Search Trigger */}
+      <div className="px-3 pt-3 pb-2 shrink-0">
         <button
           type="button"
           onClick={() => {
             onOpenCommandPalette();
             onCloseMobile();
           }}
-          className="w-full flex items-center justify-between rounded-lg border border-slate-700/80 bg-slate-950/70 px-3 py-1.5 text-xs text-slate-300 hover:border-sky-500/60 hover:text-white transition-colors"
+          className="w-full flex items-center justify-between rounded-md border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-xs text-slate-500 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-700 transition-colors"
         >
           <span className="flex items-center gap-2 truncate">
-            <Command className="h-3.5 w-3.5 text-sky-400 shrink-0" />
-            <span className="truncate">Command Palette...</span>
+            <Search className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+            <span className="truncate">Search or jump...</span>
           </span>
-          <span className="font-mono text-[10px] text-slate-400 shrink-0">
+          <kbd className="font-mono text-[10px] text-slate-400 shrink-0">
             Ctrl+K
-          </span>
+          </kbd>
         </button>
-
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
-          <input
-            type="text"
-            value={sidebarSearch}
-            onChange={(e) => setSidebarSearch(e.target.value)}
-            placeholder="Filter clients or audits..."
-            aria-label="Filter clients or audits in sidebar"
-            className="w-full rounded-lg border border-slate-700/80 bg-slate-800/80 pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none"
-          />
-        </div>
       </div>
 
-      {/* Scrollable Navigation Body */}
+      {/* Scrollable Navigation */}
       <div className="flex-1 overflow-y-auto px-3 py-2 space-y-6">
-        {/* 3. Primary Command Navigation */}
-        <div className="space-y-1">
-          <div className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Platform Workspace
+        {/* Workspace Section */}
+        <nav aria-label="Workspace" className="space-y-0.5">
+          <div className="px-2 pb-1 text-[11px] font-medium text-slate-400">
+            Workspace
           </div>
 
           <button
@@ -409,22 +479,39 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
               onSelectSection('portfolio');
               onCloseMobile();
             }}
-            className={`w-full flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
+            className={`w-full flex items-center justify-between rounded-md px-2.5 py-1.5 text-[13px] transition-colors ${
               mainSection === 'portfolio'
-                ? 'bg-sky-600 text-white font-semibold shadow-xs'
-                : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                ? 'bg-slate-100 text-slate-900 font-semibold'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
             }`}
           >
             <span className="flex items-center gap-2.5 truncate">
-              <LayoutDashboard className="h-4 w-4 shrink-0" />
-              <span className="truncate">Portfolio Command Center</span>
+              <LayoutDashboard className="h-4 w-4 shrink-0 text-slate-500" />
+              <span className="truncate">Portfolio</span>
             </span>
-            <span
-              className={`font-mono text-[11px] tabular-nums ${
-                mainSection === 'portfolio' ? 'text-sky-100' : 'text-slate-400'
-              }`}
-            >
+            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
               {audits.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onSelectSection('clients');
+              onCloseMobile();
+            }}
+            className={`w-full flex items-center justify-between rounded-md px-2.5 py-1.5 text-[13px] transition-colors ${
+              mainSection === 'clients'
+                ? 'bg-slate-100 text-slate-900 font-semibold'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
+            }`}
+          >
+            <span className="flex items-center gap-2.5 truncate">
+              <Building2 className="h-4 w-4 shrink-0 text-slate-500" />
+              <span className="truncate">Clients</span>
+            </span>
+            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+              {clients.length}
             </span>
           </button>
 
@@ -434,22 +521,39 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
               onSelectSection('library');
               onCloseMobile();
             }}
-            className={`w-full flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
+            className={`w-full flex items-center justify-between rounded-md px-2.5 py-1.5 text-[13px] transition-colors ${
               mainSection === 'library'
-                ? 'bg-sky-600 text-white font-semibold shadow-xs'
-                : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                ? 'bg-slate-100 text-slate-900 font-semibold'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
             }`}
           >
             <span className="flex items-center gap-2.5 truncate">
-              <BookOpen className="h-4 w-4 shrink-0" />
-              <span className="truncate">Vulnerability Knowledge Base</span>
+              <BookOpen className="h-4 w-4 shrink-0 text-slate-500" />
+              <span className="truncate">Knowledge Base</span>
             </span>
-            <span
-              className={`font-mono text-[11px] tabular-nums ${
-                mainSection === 'library' ? 'text-sky-100' : 'text-slate-400'
-              }`}
-            >
+            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
               {libraryCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onSelectSection('templates');
+              onCloseMobile();
+            }}
+            className={`w-full flex items-center justify-between rounded-md px-2.5 py-1.5 text-[13px] transition-colors ${
+              mainSection === 'templates'
+                ? 'bg-slate-100 text-slate-900 font-semibold'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
+            }`}
+          >
+            <span className="flex items-center gap-2.5 truncate">
+              <FileText className="h-4 w-4 shrink-0 text-slate-500" />
+              <span className="truncate">Report Templates</span>
+            </span>
+            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+              {templateCount}
             </span>
           </button>
 
@@ -459,262 +563,247 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
               onSelectSection('branding');
               onCloseMobile();
             }}
-            className={`w-full flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
+            className={`w-full flex items-center justify-between rounded-md px-2.5 py-1.5 text-[13px] transition-colors ${
               mainSection === 'branding'
-                ? 'bg-sky-600 text-white font-semibold shadow-xs'
-                : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+                ? 'bg-slate-100 text-slate-900 font-semibold'
+                : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 font-medium'
             }`}
           >
             <span className="flex items-center gap-2.5 truncate">
-              <Sliders className="h-4 w-4 shrink-0" />
-              <span className="truncate">Report Branding & Signatory</span>
+              <Sliders className="h-4 w-4 shrink-0 text-slate-500" />
+              <span className="truncate">Branding & Signatory</span>
             </span>
           </button>
-        </div>
+        </nav>
 
-        {/* 4. Active Audit Contextual Workbench Menu */}
-        {activeAudit && (
-          <div className="space-y-1">
-            <div className="flex items-center justify-between px-2 pb-1">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-sky-400 truncate">
-                Active Engagement Modules
-              </span>
-              <span className="font-mono text-[10px] text-slate-400">
-                {activeAudit.stage}
-              </span>
-            </div>
-
-            <div className="mb-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
-              <div className="text-xs font-semibold text-white truncate">
-                {activeAudit.title}
-              </div>
-              <div className="mt-0.5 flex items-center justify-between text-[11px] text-slate-400 font-mono">
-                <span className="truncate">{activeAudit.assessmentType}</span>
-                <span className="text-emerald-400 font-semibold shrink-0">
-                  {activeAuditReadiness?.closedCount}/{activeAuditReadiness?.total} Closed
-                </span>
-              </div>
-            </div>
-
-            {auditNavItems.map((item) => {
-              const Icon = item.icon;
-              const isSelected =
-                mainSection === 'audit' && auditTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    onSelectSection('audit');
-                    onSelectAuditTab(item.id);
-                    onCloseMobile();
-                  }}
-                  className={`w-full flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
-                    isSelected
-                      ? 'bg-slate-800 text-white font-semibold ring-1 ring-sky-500/50'
-                      : 'text-slate-300 hover:bg-slate-800/60 hover:text-white'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 truncate">
-                    <Icon
-                      className={`h-4 w-4 shrink-0 ${
-                        isSelected ? 'text-sky-400' : 'text-slate-400'
-                      }`}
-                    />
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  {item.counter !== undefined && (
-                    <span
-                      className={`font-mono text-[11px] tabular-nums shrink-0 ${
-                        item.highlight
-                          ? 'text-amber-400 font-bold'
-                          : isSelected
-                          ? 'text-sky-300'
-                          : 'text-slate-400'
-                      }`}
-                    >
-                      {item.counter}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {/* 5. Client -> Multi-Audit Portfolio Hierarchy Tree */}
+        {/* Capped Client & Audit Tree (Scales cleanly to 100+ clients) */}
         <div className="space-y-2">
           <div className="flex items-center justify-between px-2">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              Client Portfolio ({clients.length})
+            <span className="text-[11px] font-medium text-slate-400">
+              {clients.length > MAX_INLINE_CLIENTS_IDLE && !sidebarSearch.trim()
+                ? 'Pinned & Recent'
+                : 'Clients & Audits'}
             </span>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-0.5">
               <button
                 type="button"
                 onClick={onOpenNewClientModal}
-                className="rounded px-1.5 py-0.5 text-[11px] font-semibold text-slate-300 hover:bg-slate-800 hover:text-white"
+                title="New Client"
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900"
               >
                 +Client
               </button>
               <button
                 type="button"
                 onClick={() => onOpenNewAuditModal()}
-                className="rounded bg-sky-600/20 border border-sky-500/30 px-1.5 py-0.5 text-[11px] font-semibold text-sky-300 hover:bg-sky-600/30"
+                title="New Engagement"
+                className="rounded px-1.5 py-0.5 text-[11px] font-semibold text-slate-900 hover:bg-slate-100"
               >
                 +Audit
               </button>
             </div>
           </div>
 
-          <div className="space-y-2">
-            {filteredClients.map((client) => {
-              const clientAudits = audits.filter((a) => {
-                if (a.clientId !== client.id) return false;
-                if (!sidebarSearch.trim()) return true;
-                const q = sidebarSearch.toLowerCase();
-                return (
-                  client.name.toLowerCase().includes(q) ||
-                  a.title.toLowerCase().includes(q)
-                );
-              });
-              const isExpanded = expandedClients[client.id] ?? true;
-
-              return (
-                <div
-                  key={client.id}
-                  className="rounded-lg border border-slate-800/80 bg-slate-950/30 overflow-hidden"
+          {clients.length > 3 && (
+            <div className="px-1 relative">
+              <input
+                type="text"
+                value={sidebarSearch}
+                onChange={(e) => setSidebarSearch(e.target.value)}
+                placeholder="Filter clients or audits..."
+                aria-label="Filter clients or audits in sidebar"
+                className="w-full rounded-md border border-slate-200 bg-white px-2.5 pr-6 py-1 text-xs text-slate-800 placeholder:text-slate-400"
+              />
+              {sidebarSearch && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarSearch('')}
+                  aria-label="Clear sidebar filter"
+                  className="absolute right-2.5 top-1.5 text-slate-400 hover:text-slate-700"
                 >
-                  <div className="flex items-center justify-between px-2.5 py-2 bg-slate-800/40">
-                    <button
-                      type="button"
-                      onClick={() => toggleClient(client.id)}
-                      className="flex items-center gap-1.5 text-xs font-semibold text-slate-100 hover:text-white truncate flex-1 text-left"
-                    >
-                      {isExpanded ? (
-                        <ChevronDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-                      )}
-                      <Building2 className="h-3.5 w-3.5 text-sky-400 shrink-0" />
-                      <span className="truncate">{client.name}</span>
-                    </button>
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
 
-                    <div className="flex items-center gap-1 shrink-0">
+          <div className="space-y-2.5">
+            {visibleClients.length === 0 ? (
+              <div className="px-2 py-3 text-[11px] text-slate-400">
+                No matches for "{sidebarSearch}".
+              </div>
+            ) : (
+              visibleClients.map((client) => {
+                const rawClientAudits = auditsByClient.get(client.id) || [];
+                const q = sidebarSearch.trim().toLowerCase();
+                const clientAudits = q
+                  ? rawClientAudits.filter(
+                      (a) =>
+                        client.name.toLowerCase().includes(q) ||
+                        client.industry.toLowerCase().includes(q) ||
+                        a.title.toLowerCase().includes(q)
+                    )
+                  : rawClientAudits;
+                const isPinned = pinnedSet.has(client.id);
+                const isExpanded =
+                  q.length > 0
+                    ? true
+                    : expandedClients[client.id] ??
+                      (clients.length <= MAX_INLINE_CLIENTS_IDLE ||
+                        client.id === activeClient?.id);
+
+                return (
+                  <div key={client.id} className="space-y-0.5">
+                    <div className="group flex items-center justify-between rounded-md px-1.5 py-1 hover:bg-slate-50">
                       <button
                         type="button"
-                        onClick={() => onOpenClientPortal(client.id)}
-                        title={`Preview ${client.name} Client Portal`}
-                        aria-label={`Preview ${client.name} Client Portal`}
-                        className="rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-sky-300"
+                        onClick={() => toggleClient(client.id)}
+                        className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 hover:text-slate-950 truncate flex-1 text-left"
                       >
-                        <ExternalLink className="h-3 w-3" />
+                        {isExpanded ? (
+                          <ChevronDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                        )}
+                        {isPinned && (
+                          <Star className="h-3 w-3 fill-orange-500 text-orange-500 shrink-0" />
+                        )}
+                        <span className="truncate">{client.name}</span>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => onOpenNewAuditModal(client.id)}
-                        title={`Add Audit to ${client.name}`}
-                        aria-label={`Add Audit to ${client.name}`}
-                        className="rounded p-1 text-slate-400 hover:bg-slate-700 hover:text-white"
-                      >
-                        <Plus className="h-3 w-3" />
-                      </button>
+
+                      <div className="flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onOpenClientPortal(client.id)}
+                          title={`Open ${client.name} Client Portal`}
+                          aria-label={`Preview ${client.name} Client Portal`}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-200/60 hover:text-slate-800"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenNewAuditModal(client.id)}
+                          title={`Add Audit to ${client.name}`}
+                          aria-label={`Add Audit to ${client.name}`}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-200/60 hover:text-slate-800"
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
 
-                  {isExpanded && (
-                    <div className="p-1.5 space-y-1">
-                      {clientAudits.map((aud) => {
-                        const isSelected =
-                          mainSection === 'audit' && aud.id === activeAudit?.id;
-                        const readiness = computeClosureReadiness(
-                          aud.findings,
-                          aud.riskAcceptedOverride
-                        );
-                        return (
-                          <button
-                            key={aud.id}
-                            type="button"
-                            onClick={() => {
-                              onSelectAudit(aud.id);
-                              onCloseMobile();
-                            }}
-                            className={`w-full text-left rounded-md px-2.5 py-2 text-xs transition-colors ${
-                              isSelected
-                                ? 'bg-sky-600 text-white shadow-2xs'
-                                : 'text-slate-300 hover:bg-slate-800/70 hover:text-white'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="font-semibold truncate">
-                                {aud.title}
-                              </span>
-                              {readiness.isReadyForClosure && (
-                                <Award
-                                  className={`h-3.5 w-3.5 shrink-0 ${
-                                    isSelected
-                                      ? 'text-white'
-                                      : 'text-emerald-400'
-                                  }`}
-                                />
-                              )}
-                            </div>
-                            <div
-                              className={`mt-0.5 flex items-center justify-between text-[11px] font-mono tabular-nums ${
-                                isSelected ? 'text-sky-100' : 'text-slate-400'
+                    {isExpanded && (
+                      <div className="ml-3 pl-2.5 border-l border-slate-200/80 space-y-0.5">
+                        {clientAudits.map((aud) => {
+                          const isSelected =
+                            mainSection === 'audit' && aud.id === activeAudit?.id;
+                          const readiness = computeClosureReadiness(
+                            aud.findings,
+                            aud.riskAcceptedOverride
+                          );
+                          const hasRetestReq = aud.findings.some(
+                            (f) => f.clientRetestRequest?.pending
+                          );
+                          return (
+                            <button
+                              key={aud.id}
+                              type="button"
+                              onClick={() => {
+                                onSelectAudit(aud.id);
+                                onCloseMobile();
+                              }}
+                              className={`w-full text-left rounded-md px-2 py-1.5 transition-colors ${
+                                isSelected
+                                  ? 'bg-slate-100 text-slate-900'
+                                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
                               }`}
                             >
-                              <span>
-                                {aud.stage === 'Stage 2'
-                                  ? `Stage 2 · Iter #${aud.currentIteration}`
-                                  : aud.stage}
-                              </span>
-                              <span>
-                                {readiness.closedCount}/{readiness.total} Closed
-                              </span>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span
+                                  className={`text-xs truncate ${
+                                    isSelected ? 'font-semibold' : 'font-medium'
+                                  }`}
+                                >
+                                  {aud.title}
+                                </span>
+                                {readiness.isReadyForClosure && (
+                                  <Award className="h-3.5 w-3.5 text-green-700 shrink-0" />
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-400">
+                                <span
+                                  className={
+                                    hasRetestReq
+                                      ? 'text-blue-600 font-medium'
+                                      : ''
+                                  }
+                                >
+                                  {hasRetestReq
+                                    ? 'Retest req'
+                                    : aud.stage === 'Stage 2'
+                                    ? `Stage 2 · #${aud.currentIteration}`
+                                    : aud.stage}
+                                </span>
+                                <span>
+                                  {readiness.closedCount}/{readiness.total}
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
           </div>
+
+          {isCapped && (
+            <button
+              type="button"
+              onClick={() => {
+                onSelectSection('clients');
+                onCloseMobile();
+              }}
+              className="w-full flex items-center justify-between rounded-md px-2.5 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+            >
+              <span>
+                {sidebarSearch.trim()
+                  ? `Showing ${visibleClients.length} of ${totalMatchingClients} matches`
+                  : `View all ${clients.length} clients`}
+              </span>
+              <ArrowRight className="h-3 w-3 shrink-0" />
+            </button>
+          )}
         </div>
       </div>
 
-      {/* 6. Auditor Profile & State Backup Footer */}
-      <div className="border-t border-slate-800 bg-slate-950/60 p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-800 text-sky-400 shrink-0">
-              <UserCheck className="h-4 w-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-white truncate">
-                {activeAudit?.leadAuditor || 'Ankit Srivastva, OSCP'}
-              </div>
-              <div className="text-[11px] text-slate-400 truncate">
-                Lead Offensive Security Auditor
-              </div>
-            </div>
+      {/* Minimal Footer Profile & Backup Utilities */}
+      <div className="border-t border-slate-100 px-3 py-3 space-y-2 shrink-0">
+        <div className="px-1.5 min-w-0">
+          <div className="text-xs font-semibold text-slate-900 truncate">
+            {activeAudit?.leadAuditor || 'Ankit Srivastva, OSCP'}
+          </div>
+          <div className="text-[11px] text-slate-400 truncate font-mono">
+            {branding.certInEmpanelledId}
           </div>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5 pt-1">
+        <div className="flex items-center justify-between gap-1 pt-0.5">
           <button
             type="button"
             onClick={onExportJson}
-            title="Export JSON Workspace Backup"
-            className="flex items-center justify-center gap-1 rounded border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+            title="Export JSON Backup"
+            className="flex-1 flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors"
           >
             <Download className="h-3 w-3" />
             Backup
           </button>
           <label
-            title="Import JSON Workspace Backup"
-            className="flex items-center justify-center gap-1 rounded border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 cursor-pointer"
+            title="Restore JSON Backup"
+            className="flex-1 flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer"
           >
             <Upload className="h-3 w-3" />
             <span>Restore</span>
@@ -728,11 +817,10 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
           <button
             type="button"
             onClick={onResetSeedData}
-            title="Reset Pre-Loaded Seed Data"
-            className="flex items-center justify-center gap-1 rounded border border-slate-700 bg-slate-800/80 px-2 py-1.5 text-[11px] font-medium text-slate-300 hover:bg-slate-700 hover:text-white"
+            title="Reset Sample Workspace"
+            className="flex items-center justify-center rounded-md px-2 py-1.5 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
           >
             <RotateCcw className="h-3 w-3" />
-            Reset
           </button>
         </div>
       </div>
@@ -741,11 +829,10 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
 
   return (
     <>
-      {/* Desktop Permanent Sidebar (Collapsible w-72 <-> w-16) */}
       <aside
         aria-label="Primary Sidebar Navigation"
         className={`hidden lg:block shrink-0 no-print ${
-          collapsed ? 'w-16' : 'w-72'
+          collapsed ? 'w-16' : 'w-64'
         }`}
       >
         <div className="sticky top-0 h-screen">
@@ -753,14 +840,13 @@ export const EnterpriseSidebar: React.FC<EnterpriseSidebarProps> = ({
         </div>
       </aside>
 
-      {/* Mobile Drawer Overlay (always expanded inside drawer) */}
       {mobileOpen && (
         <div className="fixed inset-0 z-50 flex lg:hidden no-print">
           <div
-            className="fixed inset-0 bg-slate-950/60"
+            className="fixed inset-0 bg-slate-950/40 backdrop-blur-[1px]"
             onClick={onCloseMobile}
           />
-          <div className="relative z-10 flex h-full w-72">
+          <div className="relative z-10 flex h-full w-64 shadow-xl">
             {expandedSidebarContent}
           </div>
         </div>

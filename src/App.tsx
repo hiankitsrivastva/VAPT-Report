@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Shield,
   FolderPlus,
@@ -21,11 +21,16 @@ import {
   CheckCircle2,
   Menu,
   ChevronRight,
+  ChevronLeft,
+  ArrowRight,
   Copy,
   Search,
   Command,
   BarChart3,
   Users,
+  Check,
+  RotateCcw,
+  X,
 } from 'lucide-react';
 import {
   VAPTWorkspaceState,
@@ -38,6 +43,7 @@ import {
   ScopeAsset,
   ComplianceSettings,
   ReusableLibraryItem,
+  ReportTemplate,
 } from './types/vapt';
 import { INITIAL_VAPT_STATE, makeTerminalSvgDataUrl } from './data/seedData';
 import {
@@ -59,8 +65,17 @@ import { PoCAnnotatorModal } from './components/PoCAnnotatorModal';
 import { PoCFolderImporter } from './components/PoCFolderImporter';
 import { RetestLoopManager } from './components/RetestLoopManager';
 import { ClientPortalView } from './components/ClientPortalView';
+import {
+  AddLibraryToReportModal,
+  BatchInsertResult,
+} from './components/AddLibraryToReportModal';
+import { partitionLibraryDuplicates } from './utils/libraryDuplicate';
 import { AnalyticsDashboard } from './components/AnalyticsDashboard';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { ClientsDirectoryView } from './components/ClientsDirectoryView';
+import { ReportTemplateStudio } from './components/ReportTemplateStudio';
+import { DEFAULT_REPORT_TEMPLATES } from './utils/reportTemplates';
+import { paginateItems } from './utils/portfolioScale';
 import {
   EnterpriseSidebar,
   MainSection,
@@ -155,9 +170,14 @@ export default function App() {
     message: string;
   } | null>(null);
 
-  // Portfolio filters
+  // Portfolio filters & pagination (scales cleanly to 100+ clients / 500+ audits)
   const [portfolioSearch, setPortfolioSearch] = useState('');
   const [portfolioStageFilter, setPortfolioStageFilter] = useState('ALL');
+  const [portfolioPage, setPortfolioPage] = useState(1);
+  const [portfolioPageSize, setPortfolioPageSize] = useState(10);
+  const [portfolioSortBy, setPortfolioSortBy] = useState<
+    'risk_desc' | 'client_asc' | 'title_asc' | 'closure_asc'
+  >('risk_desc');
 
   // Knowledge Base / Library filters & modal
   const [librarySearch, setLibrarySearch] = useState('');
@@ -170,6 +190,31 @@ export default function App() {
   const [newLibDesc, setNewLibDesc] = useState('');
   const [newLibImpact, setNewLibImpact] = useState('');
   const [newLibRemediation, setNewLibRemediation] = useState('');
+  const [selectedLibraryIds, setSelectedLibraryIds] = useState<string[]>([]);
+  const [libraryInsertItems, setLibraryInsertItems] = useState<
+    ReusableLibraryItem[]
+  >([]);
+  const [lastLibraryTargetClientId, setLastLibraryTargetClientId] =
+    useState('');
+  const [lastLibraryTargetAuditId, setLastLibraryTargetAuditId] = useState('');
+
+  // Undo recovery snapshot for single/bulk finding deletes and bulk status/severity edits
+  const [undoSnapshot, setUndoSnapshot] = useState<{
+    auditId: string;
+    label: string;
+    previousFindings: Finding[];
+    previousSelectedFindingId: string;
+    previousSelectedFindingIds: string[];
+  } | null>(null);
+  const undoTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (undoTimerRef.current !== null) {
+        window.clearTimeout(undoTimerRef.current);
+      }
+    };
+  }, []);
 
   // Scope bulk paste
   const [bulkScopeText, setBulkScopeText] = useState('');
@@ -179,6 +224,7 @@ export default function App() {
   const [showNewAuditModal, setShowNewAuditModal] = useState(false);
   const [newAuditTitle, setNewAuditTitle] = useState('');
   const [newAuditClientId, setNewAuditClientId] = useState(selectedClientId);
+  const [newAuditClientSearch, setNewAuditClientSearch] = useState('');
   const [newAuditType, setNewAuditType] =
     useState<AssessmentType>('Web Application');
 
@@ -190,12 +236,154 @@ export default function App() {
   );
   const [newClientContact, setNewClientContact] = useState('');
 
+  const pinnedClientIds = state.pinnedClientIds || [];
+
+  const handleTogglePinClient = (clientId: string) => {
+    setState((prev) => {
+      const current = prev.pinnedClientIds || [];
+      const exists = current.includes(clientId);
+      return {
+        ...prev,
+        pinnedClientIds: exists
+          ? current.filter((id) => id !== clientId)
+          : [...current, clientId],
+      };
+    });
+  };
+
+  const customReportTemplates = state.reportTemplates || [];
+
+  const handleSaveReportTemplate = (template: ReportTemplate) => {
+    setState((prev) => {
+      const current = prev.reportTemplates || [];
+      const exists = current.some((t) => t.id === template.id);
+      return {
+        ...prev,
+        reportTemplates: exists
+          ? current.map((t) => (t.id === template.id ? template : t))
+          : [...current, template],
+      };
+    });
+  };
+
+  const handleDeleteReportTemplate = (templateId: string) => {
+    setState((prev) => ({
+      ...prev,
+      reportTemplates: (prev.reportTemplates || []).filter(
+        (t) => t.id !== templateId
+      ),
+    }));
+  };
+
+  const clientById = useMemo(
+    () => new Map(state.clients.map((c) => [c.id, c])),
+    [state.clients]
+  );
+
   const activeAudit =
     state.audits.find((a) => a.id === selectedAuditId) || state.audits[0];
   const activeClient =
-    state.clients.find((c) => c.id === activeAudit?.clientId) ||
-    state.clients.find((c) => c.id === selectedClientId) ||
+    clientById.get(activeAudit?.clientId || '') ||
+    clientById.get(selectedClientId) ||
     state.clients[0];
+
+  useEffect(() => {
+    setPortfolioPage(1);
+  }, [portfolioSearch, portfolioStageFilter, portfolioSortBy, portfolioPageSize]);
+
+  const filteredPortfolioRows = useMemo(() => {
+    const q = portfolioSearch.trim().toLowerCase();
+    const rows = state.audits
+      .map((aud) => {
+        const client = clientById.get(aud.clientId);
+        const readiness = computeClosureReadiness(
+          aud.findings,
+          aud.riskAcceptedOverride
+        );
+        const crit = aud.findings.filter((f) => f.severity === 'Critical').length;
+        const high = aud.findings.filter((f) => f.severity === 'High').length;
+        const med = aud.findings.filter((f) => f.severity === 'Medium').length;
+        const openCritHigh = aud.findings.filter(
+          (f) =>
+            f.currentStatus !== 'Closed' &&
+            (f.severity === 'Critical' || f.severity === 'High')
+        ).length;
+        const hasRetestReq = aud.findings.some(
+          (f) => f.clientRetestRequest?.pending
+        );
+        return {
+          audit: aud,
+          client,
+          readiness,
+          crit,
+          high,
+          med,
+          openCritHigh,
+          hasRetestReq,
+        };
+      })
+      .filter((row) => {
+        if (!row.client) return false;
+        if (
+          portfolioStageFilter !== 'ALL' &&
+          row.audit.stage !== portfolioStageFilter
+        ) {
+          return false;
+        }
+        if (q) {
+          const hay =
+            `${row.audit.title} ${row.client.name} ${row.client.industry} ${row.audit.assessmentType}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+    rows.sort((a, b) => {
+      switch (portfolioSortBy) {
+        case 'client_asc':
+          return (
+            (a.client?.name || '').localeCompare(b.client?.name || '') ||
+            a.audit.title.localeCompare(b.audit.title)
+          );
+        case 'title_asc':
+          return a.audit.title.localeCompare(b.audit.title);
+        case 'closure_asc':
+          return (
+            a.readiness.percentage - b.readiness.percentage ||
+            b.openCritHigh - a.openCritHigh
+          );
+        case 'risk_desc':
+        default:
+          return (
+            b.openCritHigh - a.openCritHigh ||
+            Number(b.hasRetestReq) - Number(a.hasRetestReq) ||
+            (a.client?.name || '').localeCompare(b.client?.name || '')
+          );
+      }
+    });
+
+    return rows;
+  }, [state.audits, clientById, portfolioSearch, portfolioStageFilter, portfolioSortBy]);
+
+  const portfolioPagination = useMemo(
+    () => paginateItems(filteredPortfolioRows, portfolioPage, portfolioPageSize),
+    [filteredPortfolioRows, portfolioPage, portfolioPageSize]
+  );
+
+  const matchingNewAuditClients = useMemo(() => {
+    const q = newAuditClientSearch.trim().toLowerCase();
+    const matches = q
+      ? state.clients.filter(
+          (c) =>
+            c.name.toLowerCase().includes(q) ||
+            c.industry.toLowerCase().includes(q)
+        )
+      : state.clients;
+    return {
+      visible: matches.slice(0, 12),
+      total: matches.length,
+    };
+  }, [state.clients, newAuditClientSearch]);
 
   const filteredAuditFindings = (activeAudit?.findings || []).filter((f) => {
     if (
@@ -416,10 +604,64 @@ export default function App() {
     }
   };
 
+  const recordUndoSnapshot = (
+    audit: Audit,
+    label: string,
+    prevSelectedId: string,
+    prevSelectedIds: string[]
+  ) => {
+    setUndoSnapshot({
+      auditId: audit.id,
+      label,
+      previousFindings: audit.findings,
+      previousSelectedFindingId: prevSelectedId,
+      previousSelectedFindingIds: prevSelectedIds,
+    });
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+    }
+    undoTimerRef.current = window.setTimeout(() => {
+      setUndoSnapshot(null);
+      undoTimerRef.current = null;
+    }, 8000);
+  };
+
+  const handleUndoLastFindingChange = () => {
+    if (!undoSnapshot) return;
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    const snap = undoSnapshot;
+    setState((prev) => ({
+      ...prev,
+      audits: prev.audits.map((aud) =>
+        aud.id === snap.auditId
+          ? { ...aud, findings: snap.previousFindings }
+          : aud
+      ),
+    }));
+    if (selectedAuditId === snap.auditId) {
+      setSelectedFindingId(snap.previousSelectedFindingId);
+      setSelectedFindingIds(snap.previousSelectedFindingIds);
+    }
+    setUndoSnapshot(null);
+    setAiStatusBanner({
+      type: 'info',
+      message: `Restored findings prior to "${snap.label}".`,
+    });
+  };
+
   const handleBulkUpdateStatus = (status: FindingStatus) => {
     if (!activeAudit || selectedFindingIds.length === 0) return;
     const today = new Date().toISOString().slice(0, 10);
     const count = selectedFindingIds.length;
+    recordUndoSnapshot(
+      activeAudit,
+      `Set ${count} finding${count === 1 ? '' : 's'} to ${status}`,
+      selectedFindingId,
+      selectedFindingIds
+    );
     updateAudit({
       ...activeAudit,
       findings: activeAudit.findings.map((f) =>
@@ -441,6 +683,12 @@ export default function App() {
   const handleBulkUpdateSeverity = (severity: SeverityLevel) => {
     if (!activeAudit || selectedFindingIds.length === 0) return;
     const count = selectedFindingIds.length;
+    recordUndoSnapshot(
+      activeAudit,
+      `Set ${count} finding${count === 1 ? '' : 's'} to ${severity}`,
+      selectedFindingId,
+      selectedFindingIds
+    );
     updateAudit({
       ...activeAudit,
       findings: activeAudit.findings.map((f) =>
@@ -497,6 +745,12 @@ export default function App() {
       return;
     }
     const deletedCount = activeAudit.findings.length - remaining.length;
+    recordUndoSnapshot(
+      activeAudit,
+      `Deleted ${deletedCount} finding${deletedCount === 1 ? '' : 's'}`,
+      selectedFindingId,
+      selectedFindingIds
+    );
     updateAudit({
       ...activeAudit,
       findings: remaining,
@@ -707,11 +961,19 @@ export default function App() {
 
   const handleDeleteFinding = (findingId: string) => {
     if (!activeAudit) return;
+    const target = activeAudit.findings.find((f) => f.id === findingId);
+    recordUndoSnapshot(
+      activeAudit,
+      target ? `Deleted ${target.findingCode}` : 'Deleted 1 finding',
+      selectedFindingId,
+      selectedFindingIds
+    );
     const remaining = activeAudit.findings.filter((f) => f.id !== findingId);
     updateAudit({
       ...activeAudit,
       findings: remaining,
     });
+    setSelectedFindingIds((prev) => prev.filter((id) => id !== findingId));
     setSelectedFindingId(remaining[0]?.id || '');
   };
 
@@ -785,34 +1047,140 @@ export default function App() {
   };
 
   const handleInsertLibraryItemToAudit = (item: ReusableLibraryItem) => {
-    if (!activeAudit) return;
-    const nextNum = String(activeAudit.findings.length + 1).padStart(3, '0');
+    setLibraryInsertItems([item]);
+  };
+
+  const handleConfirmInsertLibraryItems = (
+    itemsToAdd: ReusableLibraryItem[],
+    targetClientId: string,
+    targetAuditId: string,
+    targetHost: string,
+    skipDuplicates: boolean
+  ): BatchInsertResult => {
+    const targetAudit = state.audits.find((a) => a.id === targetAuditId);
+    if (!targetAudit || itemsToAdd.length === 0) {
+      return { inserted: [], skippedCount: 0 };
+    }
+
+    const { uniqueItems, duplicateItems } = partitionLibraryDuplicates(
+      itemsToAdd,
+      targetAudit.findings
+    );
+    const finalItems = skipDuplicates ? uniqueItems : itemsToAdd;
+    const skippedCount = skipDuplicates ? duplicateItems.length : 0;
+
+    if (finalItems.length === 0) {
+      return { inserted: [], skippedCount };
+    }
+
     const host =
-      activeAudit.scopeAssets[0]?.identifier || 'target.application.local';
+      targetHost.trim() ||
+      targetAudit.scopeAssets[0]?.identifier ||
+      'target.application.local';
+    const baseCount = targetAudit.findings.length;
+    const stamp = Date.now();
+
+    const createdFindings: Finding[] = finalItems.map((item, idx) => {
+      const nextNum = String(baseCount + idx + 1).padStart(3, '0');
+      return {
+        id: `finding-lib-${stamp}-${idx}`,
+        findingCode: `LIB-${nextNum}`,
+        assetName: host,
+        affectedHosts: [{ ipOrUrl: host, status: 'Open' }],
+        title: item.title,
+        severity: item.severity,
+        cvssVersion: item.cvssVersion,
+        cvssScore: item.cvssScore,
+        cvssVector: item.cvssVector,
+        stage1Status: 'Open',
+        currentStatus: 'Open',
+        description: item.description,
+        businessImpact: item.businessImpact,
+        stepsToReproduce: `1. Target ${host}.\n2. Verify ${item.title}.`,
+        remediation: item.remediation,
+        pocs: [],
+        compliance: { ...item.compliance },
+        retestHistory: [],
+      };
+    });
+
+    setState((prev) => ({
+      ...prev,
+      audits: prev.audits.map((aud) =>
+        aud.id === targetAuditId
+          ? { ...aud, findings: [...aud.findings, ...createdFindings] }
+          : aud
+      ),
+    }));
+    setLastLibraryTargetClientId(targetClientId);
+    setLastLibraryTargetAuditId(targetAuditId);
+
+    const addedLibIds = new Set(finalItems.map((i) => i.id));
+    setSelectedLibraryIds((prev) => prev.filter((id) => !addedLibIds.has(id)));
+
+    return { inserted: createdFindings, skippedCount };
+  };
+
+  const handleOpenInsertedFinding = (
+    clientId: string,
+    auditId: string,
+    findingId: string
+  ) => {
+    setSelectedClientId(clientId);
+    setSelectedAuditId(auditId);
+    setSelectedFindingId(findingId);
+    setMainSection('audit');
+    setAuditTab('findings');
+  };
+
+  const handleAddNewVulnToReport = (clientId: string, auditId: string) => {
+    const targetAudit = state.audits.find((a) => a.id === auditId);
+    if (!targetAudit) return;
+    const prefix = targetAudit.title
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((w) => w.replace(/[^A-Za-z]/g, '').toUpperCase().slice(0, 4))
+      .join('-');
+    const nextNum = String(targetAudit.findings.length + 1).padStart(3, '0');
+    const defaultHost =
+      targetAudit.scopeAssets[0]?.identifier || 'target.application.local';
     const created: Finding = {
-      id: `finding-lib-${Date.now()}`,
-      findingCode: `LIB-${nextNum}`,
-      assetName: host,
-      affectedHosts: [{ ipOrUrl: host, status: 'Open' }],
-      title: item.title,
-      severity: item.severity,
-      cvssVersion: item.cvssVersion,
-      cvssScore: item.cvssScore,
-      cvssVector: item.cvssVector,
+      id: `finding-${Date.now()}`,
+      findingCode: `${prefix || 'VAPT'}-${nextNum}`,
+      assetName: defaultHost,
+      affectedHosts: [
+        {
+          ipOrUrl: defaultHost,
+          portProtocol: '443/HTTPS',
+          status: 'Open',
+          evidenceNote: 'Initial observation',
+        },
+      ],
+      title: 'New Security Finding',
+      severity: 'Medium',
+      cvssVersion: '3.1',
+      cvssScore: 5.3,
+      cvssVector: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N',
       stage1Status: 'Open',
       currentStatus: 'Open',
-      description: item.description,
-      businessImpact: item.businessImpact,
-      stepsToReproduce: `1. Target ${host}.\n2. Verify ${item.title}.`,
-      remediation: item.remediation,
+      description: '',
+      businessImpact: '',
+      stepsToReproduce: `1. Target ${defaultHost}.\n2. Document reproduction steps.`,
+      remediation: '',
       pocs: [],
-      compliance: { ...item.compliance },
+      compliance: {},
       retestHistory: [],
     };
-    updateAudit({
-      ...activeAudit,
-      findings: [...activeAudit.findings, created],
-    });
+    setState((prev) => ({
+      ...prev,
+      audits: prev.audits.map((aud) =>
+        aud.id === auditId
+          ? { ...aud, findings: [...aud.findings, created] }
+          : aud
+      ),
+    }));
+    setSelectedClientId(clientId);
+    setSelectedAuditId(auditId);
     setSelectedFindingId(created.id);
     setMainSection('audit');
     setAuditTab('findings');
@@ -1014,9 +1382,11 @@ export default function App() {
         branding={state.branding}
         activeClient={activeClient}
         activeAudit={activeAudit}
+        pinnedClientIds={pinnedClientIds}
         mainSection={mainSection}
         auditTab={auditTab}
         libraryCount={state.library.length}
+        templateCount={DEFAULT_REPORT_TEMPLATES.length + customReportTemplates.length}
         mobileOpen={mobileSidebarOpen}
         collapsed={sidebarCollapsed}
         onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
@@ -1030,7 +1400,8 @@ export default function App() {
         }}
         onOpenNewClientModal={() => setShowNewClientModal(true)}
         onOpenNewAuditModal={(cId) => {
-          if (cId) setNewAuditClientId(cId);
+          setNewAuditClientId(cId || selectedClientId || state.clients[0]?.id || '');
+          setNewAuditClientSearch('');
           setShowNewAuditModal(true);
         }}
         onOpenClientPortal={(cId) => {
@@ -1053,22 +1424,21 @@ export default function App() {
           RIGHT WORKSPACE VIEWPORT (Contextual Top Bar + Main Content Canvas)
           ===================================================================== */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Enterprise Contextual Top Header Bar */}
-        <header className="sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 sm:px-6 py-3.5 no-print">
-          {/* Left Zone: Mobile Hamburger + Contextual Breadcrumb Trail */}
+        {/* Minimal Single-Row Top Header */}
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 backdrop-blur-sm px-4 sm:px-6 no-print shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileSidebarOpen(true)}
               aria-label="Open sidebar navigation"
-              className="rounded-lg border border-slate-200 p-2 text-slate-700 hover:bg-slate-100 lg:hidden shrink-0"
+              className="rounded-md p-1.5 text-slate-600 hover:bg-slate-100 lg:hidden shrink-0"
             >
               <Menu className="h-4 w-4" />
             </button>
 
             <nav
               aria-label="Breadcrumb"
-              className="flex items-center gap-1.5 text-xs font-medium text-slate-500 truncate"
+              className="flex items-center gap-1.5 text-[13px] text-slate-500 truncate"
             >
               <button
                 type="button"
@@ -1080,93 +1450,93 @@ export default function App() {
 
               {mainSection === 'portfolio' && (
                 <>
-                  <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-300 shrink-0" />
                   <span className="font-semibold text-slate-900 truncate">
-                    Executive Command Center
+                    Overview
+                  </span>
+                </>
+              )}
+
+              {mainSection === 'clients' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-300 shrink-0" />
+                  <span className="font-semibold text-slate-900 truncate">
+                    Clients Directory ({state.clients.length})
                   </span>
                 </>
               )}
 
               {mainSection === 'audit' && activeClient && activeAudit && (
                 <>
-                  <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-                  <span className="hidden sm:inline text-slate-600 truncate max-w-[160px]">
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-300 shrink-0" />
+                  <span className="hidden sm:inline truncate max-w-[160px]">
                     {activeClient.name}
                   </span>
-                  <ChevronRight className="hidden sm:inline h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <ChevronRight className="hidden sm:inline h-3.5 w-3.5 text-slate-300 shrink-0" />
                   <button
                     type="button"
                     onClick={() => setAuditTab('findings')}
-                    className="font-semibold text-slate-900 hover:underline truncate max-w-[220px]"
+                    className="font-semibold text-slate-900 hover:underline truncate max-w-[260px]"
                   >
                     {activeAudit.title}
                   </button>
-                  <ChevronRight className="hidden md:inline h-3.5 w-3.5 text-slate-400 shrink-0" />
-                  <span className="hidden md:inline text-sky-700 font-semibold whitespace-nowrap">
-                    {AUDIT_TAB_LABELS[auditTab]}
-                  </span>
                 </>
               )}
 
               {mainSection === 'library' && (
                 <>
-                  <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-300 shrink-0" />
                   <span className="font-semibold text-slate-900 truncate">
-                    Vulnerability Knowledge Base
+                    Knowledge Base
+                  </span>
+                </>
+              )}
+
+              {mainSection === 'templates' && (
+                <>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-300 shrink-0" />
+                  <span className="font-semibold text-slate-900 truncate">
+                    Report Templates
                   </span>
                 </>
               )}
 
               {mainSection === 'branding' && (
                 <>
-                  <ChevronRight className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-300 shrink-0" />
                   <span className="font-semibold text-slate-900 truncate">
-                    Report Branding & Governance
+                    Branding & Signatory
                   </span>
                 </>
               )}
             </nav>
           </div>
 
-          {/* Right Zone: Command Palette Trigger, Quick Audit Switcher & Primary CTA */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setCommandPaletteOpen(true)}
-              aria-label="Open Command Palette (Ctrl+K)"
-              className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-600 hover:border-slate-300 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+              aria-label="Search or jump to any client or engagement"
+              className="hidden md:flex items-center justify-between gap-4 rounded-md border border-slate-200 bg-slate-50/70 px-3 py-1.5 text-xs text-slate-500 hover:border-slate-300 hover:bg-white hover:text-slate-800 transition-colors w-[240px]"
             >
-              <Command className="h-3.5 w-3.5 text-slate-400" />
-              <span className="hidden sm:inline">Quick Jump</span>
-              <kbd className="font-mono text-[10px] text-slate-500">Ctrl+K</kbd>
+              <span className="flex items-center gap-1.5 truncate">
+                <Search className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                <span className="truncate">
+                  {activeAudit ? activeAudit.title : 'Jump to engagement...'}
+                </span>
+              </span>
+              <kbd className="font-mono text-[10px] text-slate-400 shrink-0">
+                Ctrl+K
+              </kbd>
             </button>
-
-            <select
-              value={activeAudit?.id || ''}
-              onChange={(e) => handleSelectAudit(e.target.value, auditTab)}
-              aria-label="Quick switch active VAPT engagement"
-              className="hidden md:block rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:border-slate-300 max-w-[240px] truncate"
-            >
-              {state.clients.map((c) => (
-                <optgroup key={c.id} label={c.name}>
-                  {state.audits
-                    .filter((a) => a.clientId === c.id)
-                    .map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.title} ({a.stage})
-                      </option>
-                    ))}
-                </optgroup>
-              ))}
-            </select>
 
             <button
               type="button"
               onClick={() => setClientPortalMode(true)}
-              className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             >
-              <ExternalLink className="h-3.5 w-3.5 text-sky-400" />
-              Preview as Client
+              <ExternalLink className="h-3.5 w-3.5 text-slate-300" />
+              Client Portal
             </button>
           </div>
         </header>
@@ -1174,322 +1544,304 @@ export default function App() {
         {/* Main Scrollable Content Canvas */}
         <main className="flex-1 p-5 sm:p-8 max-w-[1400px] w-full mx-auto space-y-6">
           {/* =================================================================
-              SECTION 1: PORTFOLIO COMMAND CENTER
+              SECTION 1: PORTFOLIO OVERVIEW
               ================================================================= */}
           {mainSection === 'portfolio' && (
-            <div className="space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-8">
+              <div className="flex flex-wrap items-end justify-between gap-4">
                 <div>
-                  <h1 className="text-2xl font-bold text-slate-900">
-                    VAPT Portfolio Command Center
+                  <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+                    Portfolio Overview
                   </h1>
-                  <p className="text-sm text-slate-600 mt-0.5">
-                    Enterprise offensive security governance across Web, Mobile, API, Cloud, Source Code, and 200+ Asset Network Infrastructure engagements.
+                  <p className="text-sm text-slate-500 mt-1">
+                    Active engagements, remediation progress, and deliverables across all clients.
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setShowNewClientModal(true)}
-                    className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                    className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-200 transition-colors whitespace-nowrap"
                   >
-                    + New Client Organization
+                    New Client
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowNewAuditModal(true)}
-                    className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                    className="rounded-md bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 transition-colors whitespace-nowrap"
                   >
-                    + New VAPT Engagement
+                    New Engagement
                   </button>
                 </div>
               </div>
 
-              {/* Portfolio KPI Strip (Tabular Numerals) */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-                <div className="rounded-xl border border-slate-200 bg-white p-5">
-                  <div className="text-xs font-medium text-slate-500">
-                    Active Clients
-                  </div>
-                  <div className="mt-2 text-3xl font-bold font-mono tabular-nums text-slate-900">
+              {/* Unified Hairline KPI Strip */}
+              <div className="grid grid-cols-2 lg:grid-cols-5 rounded-lg border border-slate-200 bg-white divide-y lg:divide-y-0 lg:divide-x divide-slate-100 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setMainSection('clients')}
+                  className="p-5 text-left hover:bg-slate-50/80 transition-colors"
+                >
+                  <div className="text-xs text-slate-500">Clients</div>
+                  <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
                     {totalActiveClients}
                   </div>
-                  <div className="mt-1 text-xs text-slate-500">
-                    {state.audits.length} concurrent audits tracked
+                  <div className="mt-0.5 text-[11px] text-slate-400">
+                    {state.audits.length} active audits
                   </div>
-                </div>
+                </button>
 
-                <div className="rounded-xl border border-slate-200 bg-white p-5">
-                  <div className="text-xs font-medium text-slate-500">
-                    Stage 1 vs. Stage 2 Retesting
-                  </div>
-                  <div className="mt-2 text-3xl font-bold font-mono tabular-nums text-slate-900">
+                <div className="p-5">
+                  <div className="text-xs text-slate-500">Stage 1 / Stage 2</div>
+                  <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-slate-900">
                     {stage1AuditsCount} / {stage2AuditsCount}
                   </div>
-                  <div className="mt-1 text-xs text-slate-500">
-                    Stage 1 Baseline · Stage 2 Retest Loop
+                  <div className="mt-0.5 text-[11px] text-slate-400">
+                    Baseline · Retesting
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-white p-5">
-                  <div className="text-xs font-medium text-slate-500">
-                    Open Critical / High Findings
-                  </div>
-                  <div className="mt-2 text-3xl font-bold font-mono tabular-nums text-red-700">
+                <div className="p-5">
+                  <div className="text-xs text-slate-500">Open Crit & High</div>
+                  <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-red-600">
                     {openCritHighCount}
                   </div>
-                  <div className="mt-1 text-xs text-slate-500">
-                    Across all active client scopes
+                  <div className="mt-0.5 text-[11px] text-slate-400">
+                    Across open scopes
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-white p-5">
-                  <div className="text-xs font-medium text-slate-500">
-                    Pending Client Retest Requests
-                  </div>
-                  <div className="mt-2 text-3xl font-bold font-mono tabular-nums text-sky-700">
+                <div className="p-5">
+                  <div className="text-xs text-slate-500">Retest Requests</div>
+                  <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-blue-600">
                     {pendingRetestRequestsCount}
                   </div>
-                  <div className="mt-1 text-xs text-slate-500">
-                    Submitted via Client Portal
+                  <div className="mt-0.5 text-[11px] text-slate-400">
+                    From Client Portal
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-white p-5">
-                  <div className="text-xs font-medium text-slate-500">
-                    Audits Ready for Closure
-                  </div>
-                  <div className="mt-2 text-3xl font-bold font-mono tabular-nums text-emerald-700">
+                <div className="p-5">
+                  <div className="text-xs text-slate-500">Ready for Closure</div>
+                  <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-green-700">
                     {auditsReadyForClosureCount}
                   </div>
-                  <div className="mt-1 text-xs text-slate-500">
-                    100% remediated & certified
+                  <div className="mt-0.5 text-[11px] text-slate-400">
+                    100% verified closed
                   </div>
                 </div>
               </div>
 
-              {/* Executive Visual Analytics Charts (Burndown, Compliance Heatmap, MTTR Velocity) */}
+              {/* Analytics Row */}
               <AnalyticsDashboard
                 audits={state.audits}
                 mode="portfolio"
                 title="Portfolio Executive Visual Analytics"
               />
 
-              {/* Enterprise Portfolio Risk Posture & Filter Bar */}
-              <div className="rounded-xl border border-slate-200 bg-white p-5 flex flex-wrap items-center justify-between gap-4">
-                <div className="flex flex-wrap items-center gap-6">
-                  <div>
-                    <div className="text-xs font-semibold text-slate-500">
-                      Portfolio Severity Breakdown ({allFindings.length} Total Findings)
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums">
-                      <span className={`font-bold ${SEVERITY_TEXT_CLASS.Critical}`}>
-                        {globalSevCounts.Critical} Critical
-                      </span>
-                      <span>·</span>
-                      <span className={`font-bold ${SEVERITY_TEXT_CLASS.High}`}>
-                        {globalSevCounts.High} High
-                      </span>
-                      <span>·</span>
-                      <span className={`font-bold ${SEVERITY_TEXT_CLASS.Medium}`}>
-                        {globalSevCounts.Medium} Medium
-                      </span>
-                      <span>·</span>
-                      <span className={`font-bold ${SEVERITY_TEXT_CLASS.Low}`}>
-                        {globalSevCounts.Low} Low
-                      </span>
-                      <span>·</span>
-                      <span className={`font-bold ${SEVERITY_TEXT_CLASS.Info}`}>
-                        {globalSevCounts.Info} Info
-                      </span>
-                      <span>·</span>
-                      <span className="font-bold text-slate-800">
-                        {globalClosedCount}/{allFindings.length} Verified Closed
-                      </span>
-                    </div>
+              {/* Engagements Section with Flat Filter Toolbar */}
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono tabular-nums text-slate-500">
+                    <span className="font-sans font-semibold text-sm text-slate-900 mr-1">
+                      Engagements
+                    </span>
+                    <span className={`font-semibold ${SEVERITY_TEXT_CLASS.Critical}`}>
+                      {globalSevCounts.Critical} Critical
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className={`font-semibold ${SEVERITY_TEXT_CLASS.High}`}>
+                      {globalSevCounts.High} High
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className={`font-semibold ${SEVERITY_TEXT_CLASS.Medium}`}>
+                      {globalSevCounts.Medium} Medium
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className={`font-semibold ${SEVERITY_TEXT_CLASS.Low}`}>
+                      {globalSevCounts.Low} Low
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className={`font-semibold ${SEVERITY_TEXT_CLASS.Info}`}>
+                      {globalSevCounts.Info} Info
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {globalClosedCount}/{allFindings.length} Closed
+                    </span>
                   </div>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <div className="relative">
-                    <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
-                    <input
-                      type="text"
-                      value={portfolioSearch}
-                      onChange={(e) => setPortfolioSearch(e.target.value)}
-                      placeholder="Search engagements or clients..."
-                      aria-label="Search portfolio engagements"
-                      className="rounded-lg border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 w-56"
-                    />
-                  </div>
-                  <select
-                    value={portfolioStageFilter}
-                    onChange={(e) => setPortfolioStageFilter(e.target.value)}
-                    aria-label="Filter engagements by lifecycle stage"
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800"
-                  >
-                    <option value="ALL">All Lifecycle Stages</option>
-                    <option value="Stage 1">Stage 1 (Baseline)</option>
-                    <option value="Stage 2">Stage 2 (Retesting Loop)</option>
-                    <option value="Closed">100% Closed</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Client -> Multi-Audit Portfolio Matrices */}
-              <div className="space-y-6">
-                {state.clients.map((client) => {
-                  const clientAudits = state.audits.filter((a) => {
-                    if (a.clientId !== client.id) return false;
-                    if (
-                      portfolioStageFilter !== 'ALL' &&
-                      a.stage !== portfolioStageFilter
-                    ) {
-                      return false;
-                    }
-                    if (portfolioSearch.trim()) {
-                      const q = portfolioSearch.toLowerCase();
-                      return (
-                        a.title.toLowerCase().includes(q) ||
-                        client.name.toLowerCase().includes(q) ||
-                        a.assessmentType.toLowerCase().includes(q)
-                      );
-                    }
-                    return true;
-                  });
-
-                  if (clientAudits.length === 0) return null;
-
-                  return (
-                    <div
-                      key={client.id}
-                      className="rounded-xl border border-slate-200 bg-white overflow-hidden"
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                      <input
+                        type="text"
+                        value={portfolioSearch}
+                        onChange={(e) => setPortfolioSearch(e.target.value)}
+                        placeholder="Search client or audit..."
+                        aria-label="Search portfolio engagements"
+                        className="rounded-md border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 w-56"
+                      />
+                    </div>
+                    <select
+                      value={portfolioStageFilter}
+                      onChange={(e) => setPortfolioStageFilter(e.target.value)}
+                      aria-label="Filter engagements by lifecycle stage"
+                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
                     >
-                      <div className="border-b border-slate-200 bg-slate-50 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
-                        <div>
-                          <div className="text-xs text-slate-500">
-                            {client.industry} · {client.headquarters} · Primary Contact:{' '}
-                            {client.primaryContactName}
-                          </div>
-                          <h2 className="text-lg font-bold text-slate-900">
-                            {client.name} ({clientAudits.length} Concurrent{' '}
-                            {clientAudits.length === 1 ? 'Audit' : 'Audits'})
-                          </h2>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedClientId(client.id);
-                              if (clientAudits[0]) {
-                                setSelectedAuditId(clientAudits[0].id);
-                              }
-                              setClientPortalMode(true);
-                            }}
-                            className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5 text-sky-600" />
-                            Open {client.name} Portal (/portal/{client.portalToken})
-                          </button>
-                        </div>
-                      </div>
+                      <option value="ALL">All Stages</option>
+                      <option value="Stage 1">Stage 1</option>
+                      <option value="Stage 2">Stage 2</option>
+                      <option value="Closed">Closed</option>
+                    </select>
+                    <select
+                      value={portfolioSortBy}
+                      onChange={(e) =>
+                        setPortfolioSortBy(
+                          e.target.value as
+                            | 'risk_desc'
+                            | 'client_asc'
+                            | 'title_asc'
+                            | 'closure_asc'
+                        )
+                      }
+                      aria-label="Sort portfolio engagements"
+                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+                    >
+                      <option value="risk_desc">Sort: Highest Risk</option>
+                      <option value="client_asc">Sort: Client A–Z</option>
+                      <option value="title_asc">Sort: Engagement A–Z</option>
+                      <option value="closure_asc">Sort: Lowest Closure %</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => setMainSection('clients')}
+                      className="flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      All Clients ({state.clients.length})
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
 
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left border-collapse">
-                          <thead>
-                            <tr className="border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500 bg-slate-50/50">
-                              <th className="py-3 px-6">Engagement Title</th>
-                              <th className="py-3 px-4">Assessment Type</th>
-                              <th className="py-3 px-4">Lifecycle Stage</th>
-                              <th className="py-3 px-4 text-right">Scope Assets</th>
-                              <th className="py-3 px-4 text-right">
-                                Findings (Crit/High/Med)
-                              </th>
-                              <th className="py-3 px-4 text-right">
-                                Closure Progress
-                              </th>
-                              <th className="py-3 px-6 text-right">
-                                Enterprise Actions
-                              </th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-200 text-xs">
-                            {clientAudits.map((aud) => {
-                              const readiness = computeClosureReadiness(
-                                aud.findings,
-                                aud.riskAcceptedOverride
-                              );
-                              const crit = aud.findings.filter(
-                                (f) => f.severity === 'Critical'
-                              ).length;
-                              const high = aud.findings.filter(
-                                (f) => f.severity === 'High'
-                              ).length;
-                              const med = aud.findings.filter(
-                                (f) => f.severity === 'Medium'
-                              ).length;
-
+                {/* Flat Paginated Engagements Table (Scales cleanly to 100+ clients) */}
+                <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-100 text-[11px] font-medium text-slate-400">
+                          <th className="py-2.5 pl-4 pr-2 font-medium whitespace-nowrap">Client</th>
+                          <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">Engagement</th>
+                          <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">Type</th>
+                          <th className="py-2.5 px-2 font-medium whitespace-nowrap">Stage</th>
+                          <th className="py-2.5 px-2 text-right font-medium whitespace-nowrap">Assets</th>
+                          <th className="py-2.5 px-2 text-right font-medium whitespace-nowrap">Severity</th>
+                          <th className="py-2.5 px-2 text-right font-medium whitespace-nowrap">Closed</th>
+                          <th className="py-2.5 pl-2 pr-4 text-right font-medium whitespace-nowrap">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 text-[13px]">
+                        {portfolioPagination.pageItems.length === 0 ? (
+                          <tr>
+                            <td
+                              colSpan={8}
+                              className="py-12 px-5 text-center text-xs text-slate-500"
+                            >
+                              No engagements match your current search or stage filter.
+                            </td>
+                          </tr>
+                        ) : (
+                          portfolioPagination.pageItems.map(
+                            ({ audit: aud, client, readiness, crit, high, med, hasRetestReq }) => {
+                              if (!client) return null;
                               return (
                                 <tr
                                   key={aud.id}
-                                  className="hover:bg-slate-50/80 transition-colors"
+                                  className="hover:bg-slate-50/70 transition-colors"
                                 >
-                                  <td className="py-3.5 px-6 font-semibold text-slate-900">
-                                    {aud.title}
-                                    {aud.findings.some(
-                                      (f) => f.clientRetestRequest?.pending
-                                    ) && (
-                                      <span className="ml-2 text-[11px] font-normal text-sky-700">
-                                        · Retest Request Waiting
-                                      </span>
+                                  <td className="py-2.5 pl-4 pr-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSelectedClientId(client.id);
+                                        setSelectedAuditId(aud.id);
+                                        setClientPortalMode(true);
+                                      }}
+                                      title="Open Client Portal"
+                                      className="text-left group"
+                                    >
+                                      <div className="text-xs font-semibold text-slate-900 group-hover:underline truncate max-w-[155px]">
+                                        {client.name}
+                                      </div>
+                                      <div className="text-[11px] text-slate-400 truncate max-w-[155px]">
+                                        {client.industry}
+                                      </div>
+                                    </button>
+                                  </td>
+                                  <td className="py-2.5 px-2.5 font-medium text-slate-900">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleSelectAudit(aud.id, 'findings')
+                                      }
+                                      className="text-left text-xs font-medium hover:underline line-clamp-2 max-w-[200px]"
+                                    >
+                                      {aud.title}
+                                    </button>
+                                    {hasRetestReq && (
+                                      <div className="text-[11px] font-medium text-blue-600 mt-0.5 whitespace-nowrap">
+                                        Retest requested
+                                      </div>
                                     )}
                                   </td>
-                                  <td className="py-3.5 px-4 text-slate-600">
+                                  <td className="py-2.5 px-2.5 text-[11px] text-slate-500 max-w-[130px] truncate">
                                     {aud.assessmentType}
                                   </td>
-                                  <td className="py-3.5 px-4 font-mono text-slate-800">
+                                  <td className="py-2.5 px-2 text-xs font-mono text-slate-600 whitespace-nowrap">
                                     {aud.stage === 'Stage 2'
-                                      ? `Stage 2 — Retest #${aud.currentIteration}`
+                                      ? `Stage 2 · #${aud.currentIteration}`
                                       : aud.stage}
                                   </td>
-                                  <td className="py-3.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                                  <td className="py-2.5 px-2 text-right text-xs font-mono tabular-nums text-slate-600 whitespace-nowrap">
                                     {aud.scopeAssets.length}
                                   </td>
-                                  <td className="py-3.5 px-4 text-right font-mono tabular-nums">
-                                    <span className={`${SEVERITY_TEXT_CLASS.Critical} font-bold`}>
+                                  <td className="py-2.5 px-2 text-right text-xs font-mono tabular-nums whitespace-nowrap">
+                                    <span className={`${SEVERITY_TEXT_CLASS.Critical} font-semibold`}>
                                       {crit}C
                                     </span>{' '}
-                                    /{' '}
-                                    <span className={`${SEVERITY_TEXT_CLASS.High} font-bold`}>
+                                    <span className="text-slate-300">/</span>{' '}
+                                    <span className={`${SEVERITY_TEXT_CLASS.High} font-semibold`}>
                                       {high}H
                                     </span>{' '}
-                                    /{' '}
-                                    <span className={`${SEVERITY_TEXT_CLASS.Medium} font-bold`}>
+                                    <span className="text-slate-300">/</span>{' '}
+                                    <span className={`${SEVERITY_TEXT_CLASS.Medium} font-semibold`}>
                                       {med}M
                                     </span>
                                   </td>
-                                  <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold">
-                                    {readiness.closedCount} / {readiness.total} (
-                                    {readiness.percentage}%)
+                                  <td className="py-2.5 px-2 text-right text-xs font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                                    {readiness.closedCount}/{readiness.total}{' '}
+                                    <span className="text-slate-400">
+                                      ({readiness.percentage}%)
+                                    </span>
                                   </td>
-                                  <td className="py-3.5 px-6 text-right">
-                                    <div className="flex items-center justify-end gap-1.5">
+                                  <td className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center gap-0.5">
                                       <button
                                         type="button"
                                         onClick={() =>
                                           handleSelectAudit(aud.id, 'findings')
                                         }
-                                        className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                                        className="rounded-md bg-slate-900 px-2 py-1 text-[11px] font-medium text-white hover:bg-slate-800 whitespace-nowrap"
                                       >
-                                        Open Workbench
+                                        Open
                                       </button>
                                       <button
                                         type="button"
                                         onClick={() =>
                                           handleSelectAudit(aud.id, 'retesting')
                                         }
-                                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                        className="rounded-md px-1.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
                                       >
                                         Retest
                                       </button>
@@ -1505,9 +1857,9 @@ export default function App() {
                                               : 'formal'
                                           )
                                         }
-                                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                        className="rounded-md px-1.5 py-1 text-[11px] font-mono font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
                                       >
-                                        .DOCX
+                                        .docx
                                       </button>
                                       <button
                                         type="button"
@@ -1518,23 +1870,103 @@ export default function App() {
                                             state.branding
                                           )
                                         }
-                                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                        className="rounded-md px-1.5 py-1 text-[11px] font-mono font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
                                       >
-                                        .XLSX
+                                        .xlsx
                                       </button>
                                     </div>
                                   </td>
                                 </tr>
                               );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
+                            }
+                          )
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Pagination Footer */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-5 py-3 text-xs text-slate-500">
+                    <div className="flex items-center gap-3 font-mono tabular-nums">
+                      <span>
+                        {portfolioPagination.startIndex}–{portfolioPagination.endIndex} of{' '}
+                        {portfolioPagination.total} engagement(s)
+                      </span>
+                      <select
+                        value={portfolioPageSize}
+                        onChange={(e) => setPortfolioPageSize(Number(e.target.value))}
+                        aria-label="Engagements per page"
+                        className="rounded border border-slate-200 bg-white px-2 py-0.5 text-xs text-slate-700"
+                      >
+                        <option value={10}>10 / page</option>
+                        <option value={25}>25 / page</option>
+                        <option value={50}>50 / page</option>
+                      </select>
                     </div>
-                  );
-                })}
+
+                    <div className="flex items-center gap-1.5 font-mono tabular-nums">
+                      <button
+                        type="button"
+                        disabled={portfolioPagination.page <= 1}
+                        onClick={() => setPortfolioPage((p) => Math.max(1, p - 1))}
+                        aria-label="Previous engagements page"
+                        className="rounded-md border border-slate-200 bg-white p-1 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                      </button>
+                      <span className="px-2">
+                        Page {portfolioPagination.page} / {portfolioPagination.totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={
+                          portfolioPagination.page >= portfolioPagination.totalPages
+                        }
+                        onClick={() =>
+                          setPortfolioPage((p) =>
+                            Math.min(portfolioPagination.totalPages, p + 1)
+                          )
+                        }
+                        aria-label="Next engagements page"
+                        className="rounded-md border border-slate-200 bg-white p-1 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
+          )}
+
+          {/* =================================================================
+              SECTION 1B: CLIENTS DIRECTORY (100+ Clients Scale View)
+              ================================================================= */}
+          {mainSection === 'clients' && (
+            <ClientsDirectoryView
+              clients={state.clients}
+              audits={state.audits}
+              branding={state.branding}
+              pinnedClientIds={pinnedClientIds}
+              onTogglePinClient={handleTogglePinClient}
+              onSelectAudit={(audId, tab) =>
+                handleSelectAudit(audId, tab || 'findings')
+              }
+              onOpenClientPortal={(cId) => {
+                setSelectedClientId(cId);
+                const firstAud = state.audits.find((a) => a.clientId === cId);
+                if (firstAud) setSelectedAuditId(firstAud.id);
+                setClientPortalMode(true);
+              }}
+              onOpenNewClientModal={() => setShowNewClientModal(true)}
+              onOpenNewAuditModal={(cId) => {
+                setNewAuditClientId(
+                  cId || selectedClientId || state.clients[0]?.id || ''
+                );
+                setNewAuditClientSearch('');
+                setShowNewAuditModal(true);
+              }}
+            />
           )}
 
           {/* =================================================================
@@ -1542,50 +1974,49 @@ export default function App() {
               ================================================================= */}
           {mainSection === 'audit' && activeAudit && activeClient && (
             <div className="space-y-6">
-              {/* Audit Contextual Header */}
-              <div className="rounded-xl border border-slate-200 bg-white p-6">
-                <div className="flex flex-wrap items-start justify-between gap-4">
+              {/* Clean Borderless Audit Header & Underline Tabs */}
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-end justify-between gap-4">
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-                      <span className="font-semibold text-slate-800">
+                      <span className="font-medium text-slate-700">
                         {activeClient.name}
                       </span>
-                      <span>·</span>
+                      <span aria-hidden="true">·</span>
                       <span>{activeAudit.assessmentType}</span>
-                      <span>·</span>
-                      <span className="font-mono font-semibold text-sky-700">
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono">
                         {activeAudit.stage === 'Stage 2'
-                          ? `Stage 2 — Retest Iteration #${activeAudit.currentIteration}`
+                          ? `Stage 2 · Iter #${activeAudit.currentIteration}`
                           : activeAudit.stage}
                       </span>
-                      <span>·</span>
-                      <span className="font-mono">
-                        {activeAudit.scopeAssets.length} Scope Assets
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums">
+                        {activeAudit.scopeAssets.length} assets
                       </span>
-                      <span>·</span>
-                      <span className="font-mono font-semibold text-emerald-700">
-                        {auditReadiness?.closedCount}/{auditReadiness?.total}{' '}
-                        Closed ({auditReadiness?.percentage}%)
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums font-medium text-green-700">
+                        {auditReadiness?.closedCount}/{auditReadiness?.total} closed
                       </span>
                     </div>
-                    <h1 className="text-2xl font-bold text-slate-900">
+                    <h1 className="text-2xl font-bold tracking-tight text-slate-900">
                       {activeAudit.title}
                     </h1>
                   </div>
 
-                  {/* Quick Deliverable Export & Audit Analytics Buttons */}
-                  <div className="flex flex-wrap items-center gap-2 no-print">
+                  {/* Compact Deliverable Actions */}
+                  <div className="flex flex-wrap items-center gap-1.5 no-print">
                     <button
                       type="button"
                       onClick={() => setShowAuditAnalytics((prev) => !prev)}
-                      className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                         showAuditAnalytics
-                          ? 'border-sky-600 bg-sky-50 text-sky-800'
-                          : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
+                          ? 'border-slate-900 bg-slate-900 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                     >
-                      <BarChart3 className="h-3.5 w-3.5 text-sky-600" />
-                      {showAuditAnalytics ? 'Hide Analytics' : 'Audit Analytics'}
+                      <BarChart3 className="h-3.5 w-3.5" />
+                      Analytics
                     </button>
                     <button
                       type="button"
@@ -1597,10 +2028,9 @@ export default function App() {
                           'draft'
                         )
                       }
-                      className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                     >
-                      <FileText className="h-3.5 w-3.5 text-amber-600" />
-                      Draft .DOCX
+                      Draft .docx
                     </button>
                     <button
                       type="button"
@@ -1612,27 +2042,27 @@ export default function App() {
                           'formal'
                         )
                       }
-                      className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                      className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                     >
-                      <FileText className="h-3.5 w-3.5 text-sky-600" />
-                      Formal Report .DOCX
+                      Formal .docx
                     </button>
-                    <button
-                      type="button"
-                      disabled={!auditReadiness?.isReadyForClosure}
-                      onClick={() =>
-                        generateWordReportDocx(
-                          activeAudit,
-                          activeClient,
-                          state.branding,
-                          'closure'
-                        )
-                      }
-                      className="flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:bg-slate-200 disabled:text-slate-500 whitespace-nowrap"
-                    >
-                      <Award className="h-3.5 w-3.5" />
-                      Closure Report .DOCX
-                    </button>
+                    {auditReadiness?.isReadyForClosure && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          generateWordReportDocx(
+                            activeAudit,
+                            activeClient,
+                            state.branding,
+                            'closure'
+                          )
+                        }
+                        className="flex items-center gap-1 rounded-md bg-green-700 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-green-800 whitespace-nowrap"
+                      >
+                        <Award className="h-3.5 w-3.5" />
+                        Closure .docx
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() =>
@@ -1642,88 +2072,41 @@ export default function App() {
                           state.branding
                         )
                       }
-                      className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                      className="rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
                     >
-                      <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-400" />
-                      Excel Tracker .XLSX
+                      Export .xlsx
                     </button>
                   </div>
                 </div>
 
-                {/* Audit Navigation Tabs */}
-                <div className="mt-6 flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 no-print">
-                  <button
-                    type="button"
-                    onClick={() => setAuditTab('findings')}
-                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                      auditTab === 'findings'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <Shield className="h-3.5 w-3.5" />
-                    Findings & AI Writeup ({activeAudit.findings.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAuditTab('importer')}
-                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                      auditTab === 'importer'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <FolderPlus className="h-3.5 w-3.5" />
-                    PoC Folder / ZIP Importer
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAuditTab('retesting')}
-                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                      auditTab === 'retesting'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    Stage 2 Retesting Loop (Iter #{activeAudit.currentIteration})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAuditTab('scope')}
-                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                      auditTab === 'scope'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <Server className="h-3.5 w-3.5" />
-                    Scope & Asset Inventory ({activeAudit.scopeAssets.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAuditTab('compliance')}
-                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                      auditTab === 'compliance'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <CheckSquare className="h-3.5 w-3.5" />
-                    Scoring & Compliance Checkboxes
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAuditTab('deliverables')}
-                    className={`flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-                      auditTab === 'deliverables'
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <FileText className="h-3.5 w-3.5" />
-                    3 Word Templates & Excel Engine
-                  </button>
+                {/* Minimal Underline Tab Bar */}
+                <div className="flex items-center gap-6 border-b border-slate-200 overflow-x-auto no-print">
+                  {(
+                    [
+                      { id: 'findings', label: `Findings (${activeAudit.findings.length})` },
+                      { id: 'importer', label: 'PoC Import' },
+                      { id: 'retesting', label: `Retesting (#${activeAudit.currentIteration})` },
+                      { id: 'scope', label: `Scope (${activeAudit.scopeAssets.length})` },
+                      { id: 'compliance', label: 'Compliance' },
+                      { id: 'deliverables', label: 'Reports' },
+                    ] as { id: AuditTab; label: string }[]
+                  ).map((t) => {
+                    const active = auditTab === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setAuditTab(t.id)}
+                        className={`-mb-px border-b-2 pb-2.5 text-[13px] transition-colors whitespace-nowrap shrink-0 ${
+                          active
+                            ? 'border-slate-900 font-semibold text-slate-900'
+                            : 'border-transparent font-medium text-slate-500 hover:text-slate-900 hover:border-slate-200'
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1768,66 +2151,59 @@ export default function App() {
                   ============================================================= */}
               {auditTab === 'findings' && (
                 <div className="space-y-6">
-                  {/* View Mode Switcher: Group by Vulnerability vs Group by Asset/IP */}
-                  <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold text-slate-600">
-                        Findings View Mode:
-                      </span>
-                      <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-                        <button
-                          type="button"
-                          onClick={() => setGroupingMode('vulnerability')}
-                          className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                            groupingMode === 'vulnerability'
-                              ? 'bg-white text-slate-900 shadow-2xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          <Layers className="h-3.5 w-3.5" />
-                          Group by Vulnerability (Affected Hosts Table)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setGroupingMode('asset')}
-                          className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                            groupingMode === 'asset'
-                              ? 'bg-white text-slate-900 shadow-2xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          <Server className="h-3.5 w-3.5" />
-                          Group by Asset / IP ({assetGroups.length} Unique Hosts)
-                        </button>
-                      </div>
+                  {/* Flat View Mode Toolbar */}
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setGroupingMode('vulnerability')}
+                        className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                          groupingMode === 'vulnerability'
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <Layers className="h-3.5 w-3.5" />
+                        By Vulnerability
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setGroupingMode('asset')}
+                        className={`flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                          groupingMode === 'asset'
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        <Server className="h-3.5 w-3.5" />
+                        By Asset ({assetGroups.length})
+                      </button>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={handleAddNewFinding}
-                        className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                        className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                       >
                         <Plus className="h-3.5 w-3.5" />
-                        Add Manual Finding
+                        Add Finding
                       </button>
                       <button
                         type="button"
                         disabled={batchAiRunning}
                         onClick={handleBatchGenerateAllFindingsWithAI}
-                        className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                        className="flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
                       >
-                        <Sparkles className="h-3.5 w-3.5 text-sky-400" />
-                        {batchAiRunning
-                          ? 'Batch Generating Writeups...'
-                          : 'Generate All Draft Findings with AI'}
+                        <Sparkles className="h-3.5 w-3.5 text-slate-300" />
+                        {batchAiRunning ? 'Generating...' : 'Generate All (AI)'}
                       </button>
                     </div>
                   </div>
 
                   {groupingMode === 'asset' ? (
                     /* GROUP BY ASSET / IP VIEW (Essential for 200+ Asset Network Scans) */
-                    <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                    <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
                       <div className="border-b border-slate-200 bg-slate-50 px-6 py-4 flex items-center justify-between">
                         <div>
                           <h3 className="text-sm font-bold text-slate-900">
@@ -1855,7 +2231,7 @@ export default function App() {
                               </th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-slate-200 text-xs">
+                          <tbody className="divide-y divide-slate-100 text-xs">
                             {assetGroups.map((grp) => (
                               <tr
                                 key={grp.assetIdentifier}
@@ -1907,13 +2283,13 @@ export default function App() {
                     <div className="space-y-4">
                       {/* Bulk Finding Operations Bar (visible when 1+ findings checked) */}
                       {selectedFindingIds.length > 0 && (
-                        <div className="rounded-xl border border-sky-200 bg-sky-50/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                        <div className="rounded-xl border border-slate-300 bg-slate-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
                           <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
-                            <span className="font-mono text-sky-800 tabular-nums">
+                            <span className="font-mono text-slate-900 tabular-nums">
                               {selectedFindingIds.length} selected
                             </span>
                             <span className="text-slate-400">·</span>
-                            <span className="font-medium text-slate-700">
+                            <span className="font-medium text-slate-600">
                               Bulk Operations
                             </span>
                           </div>
@@ -1930,7 +2306,7 @@ export default function App() {
                                   e.target.value = '';
                                 }
                               }}
-                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800"
+                              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800"
                             >
                               <option value="" disabled>
                                 Set Status...
@@ -1957,7 +2333,7 @@ export default function App() {
                                   e.target.value = '';
                                 }
                               }}
-                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800"
+                              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800"
                             >
                               <option value="" disabled>
                                 Set Severity...
@@ -1978,13 +2354,13 @@ export default function App() {
                                 }
                                 placeholder="Assign owner (e.g. AppSec Team)"
                                 aria-label="Bulk remediation owner"
-                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 w-44"
+                                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 w-44"
                               />
                               <button
                                 type="button"
                                 onClick={handleBulkAssignOwner}
                                 disabled={!bulkOwnerInput.trim()}
-                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap"
+                                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap"
                               >
                                 Assign
                               </button>
@@ -1996,7 +2372,7 @@ export default function App() {
                               onClick={handleBulkGenerateSelectedWithAI}
                               className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
                             >
-                              <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                              <Sparkles className="h-3.5 w-3.5 text-slate-300" />
                               AI Writeup ({selectedFindingIds.length})
                             </button>
 
@@ -2019,10 +2395,10 @@ export default function App() {
                         </div>
                       )}
 
-                      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                        {/* Left Vulnerability Queue with Bulk Select, Filters & J/K Navigation */}
-                        <div className="lg:col-span-4 rounded-xl border border-slate-200 bg-white overflow-hidden">
-                          <div className="border-b border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
+                      <div className="grid grid-cols-1 lg:grid-cols-12 rounded-lg border border-slate-200 bg-white overflow-hidden lg:divide-x divide-slate-100 items-stretch">
+                        {/* Left Vulnerability Queue */}
+                        <div className="lg:col-span-4 flex flex-col border-b lg:border-b-0 border-slate-200">
+                          <div className="border-b border-slate-100 p-3 space-y-2">
                             <div className="flex items-center justify-between gap-2">
                               <label className="flex items-center gap-2 cursor-pointer text-xs font-bold uppercase tracking-wider text-slate-700">
                                 <input
@@ -2035,7 +2411,7 @@ export default function App() {
                                   }
                                   onChange={toggleSelectAllFiltered}
                                   aria-label="Select all filtered findings"
-                                  className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                                  className="h-3.5 w-3.5 rounded border-slate-200 text-sky-600 focus:ring-sky-500"
                                 />
                                 <span>
                                   Queue ({filteredAuditFindings.length} /{' '}
@@ -2060,7 +2436,7 @@ export default function App() {
                                 }
                                 placeholder="Search ID, title, or host..."
                                 aria-label="Filter findings in audit"
-                                className="w-full rounded-lg border border-slate-300 bg-white pl-8 pr-2.5 py-1 text-xs text-slate-900"
+                                className="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 py-1 text-xs text-slate-900"
                               />
                             </div>
 
@@ -2071,7 +2447,7 @@ export default function App() {
                                   setFindingSeverityFilter(e.target.value)
                                 }
                                 aria-label="Filter findings by severity"
-                                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+                                className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
                               >
                                 <option value="ALL">All Severities</option>
                                 <option value="Critical">Critical</option>
@@ -2086,7 +2462,7 @@ export default function App() {
                                   setFindingStatusFilter(e.target.value)
                                 }
                                 aria-label="Filter findings by status"
-                                className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+                                className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
                               >
                                 <option value="ALL">All Statuses</option>
                                 <option value="Open">Open</option>
@@ -2101,7 +2477,7 @@ export default function App() {
                             </div>
                           </div>
 
-                          <div className="divide-y divide-slate-200 max-h-[750px] overflow-y-auto">
+                          <div className="divide-y divide-slate-100 max-h-[750px] overflow-y-auto">
                             {filteredAuditFindings.length === 0 ? (
                               <div className="p-6 text-center text-xs text-slate-500">
                                 No findings match your active filter criteria.
@@ -2117,7 +2493,7 @@ export default function App() {
                                     key={f.id}
                                     className={`flex items-start gap-2.5 p-3.5 transition-colors ${
                                       isSelected
-                                        ? 'bg-sky-50/90'
+                                        ? 'bg-slate-100/80'
                                         : 'hover:bg-slate-50'
                                     }`}
                                   >
@@ -2128,7 +2504,7 @@ export default function App() {
                                         toggleFindingCheckbox(f.id)
                                       }
                                       aria-label={`Select finding ${f.findingCode}`}
-                                      className="mt-1 h-3.5 w-3.5 rounded border-slate-300 text-sky-600 focus:ring-sky-500 shrink-0 cursor-pointer"
+                                      className="mt-1 h-3.5 w-3.5 rounded border-slate-200 text-sky-600 focus:ring-sky-500 shrink-0 cursor-pointer"
                                     />
                                     <button
                                       type="button"
@@ -2175,45 +2551,44 @@ export default function App() {
                           </div>
                         </div>
 
-                      {/* Right Detailed Finding Writeup Editor */}
-                      <div className="lg:col-span-8 rounded-xl border border-slate-200 bg-white p-6 space-y-6">
+                      {/* Right Finding Editor */}
+                      <div className="lg:col-span-8 p-6 space-y-6 bg-white">
                         {activeFinding ? (
                           <>
                             {/* Finding Editor Top Action Bar */}
-                            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
-                              <div>
-                                <div className="text-xs font-mono text-slate-500">
-                                  {activeFinding.findingCode} · Folder:{' '}
-                                  {activeFinding.folderRawName || 'Manual Entry'}
+                            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4">
+                              <div className="min-w-0">
+                                <div className="text-[11px] font-mono text-slate-400">
+                                  {activeFinding.findingCode} · {activeFinding.folderRawName || 'Manual'}
                                 </div>
-                                <h2 className="text-lg font-bold text-slate-900 mt-0.5">
+                                <h2 className="text-base font-bold text-slate-900 mt-0.5 leading-snug">
                                   {activeFinding.title}
                                 </h2>
                               </div>
 
-                              <div className="flex flex-wrap items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                                 <button
                                   type="button"
                                   disabled={aiGeneratingId === activeFinding.id}
                                   onClick={() =>
                                     handleGenerateFindingWithAI(activeFinding)
                                   }
-                                  className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                                  className="flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
                                 >
-                                  <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                                  <Sparkles className="h-3.5 w-3.5 text-slate-300" />
                                   {aiGeneratingId === activeFinding.id
-                                    ? 'Generating with Gemini Vision...'
-                                    : 'Generate Finding with AI'}
+                                    ? 'Generating...'
+                                    : 'Generate with AI'}
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() =>
                                     handleSaveFindingToLibrary(activeFinding)
                                   }
-                                  className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                  className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                                 >
-                                  <BookOpen className="h-3.5 w-3.5" />
-                                  Save to Library
+                                  <BookOpen className="h-3.5 w-3.5 text-slate-500" />
+                                  Save
                                 </button>
                                 <button
                                   type="button"
@@ -2221,9 +2596,9 @@ export default function App() {
                                     handleCloneFinding(activeFinding)
                                   }
                                   title="Duplicate Finding"
-                                  className="flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+                                  className="flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                                 >
-                                  <Copy className="h-3.5 w-3.5" />
+                                  <Copy className="h-3.5 w-3.5 text-slate-500" />
                                   Clone
                                 </button>
                                 {activeAudit.findings.length > 1 && (
@@ -2234,7 +2609,7 @@ export default function App() {
                                     }
                                     title="Delete Finding"
                                     aria-label={`Delete finding ${activeFinding.findingCode}`}
-                                    className="rounded-lg border border-slate-200 bg-white p-2 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-600"
+                                    className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-600 transition-colors"
                                   >
                                     <Trash2 className="h-3.5 w-3.5" />
                                   </button>
@@ -2257,7 +2632,7 @@ export default function App() {
                                       title: e.target.value,
                                     })
                                   }
-                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-900"
+                                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold text-slate-900"
                                 />
                               </div>
 
@@ -2277,7 +2652,7 @@ export default function App() {
                                       })
                                     }
                                     placeholder="e.g. Payments API Team"
-                                    className="w-full rounded-lg border border-slate-300 pl-8 pr-3 py-2 text-xs text-slate-900"
+                                    className="w-full rounded-lg border border-slate-200 pl-8 pr-3 py-2 text-xs text-slate-900"
                                   />
                                 </div>
                               </div>
@@ -2301,7 +2676,7 @@ export default function App() {
                                           : activeFinding.closureDate,
                                     })
                                   }
-                                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-900"
+                                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-900"
                                 >
                                   <option value="Open">Open</option>
                                   <option value="Partially Fixed">
@@ -2316,21 +2691,18 @@ export default function App() {
                               </div>
                             </div>
 
-                            {/* Conditional CVSS Calculator Row (Only shown if CVSS checkbox enabled) */}
+                            {/* Clean Inline CVSS Strip */}
                             {activeAudit.complianceSettings.cvss && (
-                              <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-wrap items-center justify-between gap-4">
-                                <div className="space-y-1">
-                                  <div className="text-xs font-bold text-slate-900">
-                                    CVSS v{activeFinding.cvssVersion} Base Score & Vector
-                                  </div>
-                                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-700">
-                                    <span className="font-bold text-slate-900">
-                                      Score: {activeFinding.cvssScore.toFixed(1)}{' '}
-                                      ({activeFinding.severity})
-                                    </span>
-                                    <span>·</span>
-                                    <span>{activeFinding.cvssVector}</span>
-                                  </div>
+                              <div className="rounded-md bg-slate-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                                <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                                  <span
+                                    className={`rounded px-2 py-0.5 text-[11px] font-bold tabular-nums ${SEVERITY_BADGE_CLASS[activeFinding.severity]}`}
+                                  >
+                                    {activeFinding.cvssScore.toFixed(1)} {activeFinding.severity.toUpperCase()}
+                                  </span>
+                                  <span className="text-slate-500 truncate max-w-[340px]">
+                                    {activeFinding.cvssVector}
+                                  </span>
                                 </div>
 
                                 <div className="flex items-center gap-2">
@@ -2343,7 +2715,7 @@ export default function App() {
                                       })
                                     }
                                     aria-label="Finding Severity"
-                                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-900"
+                                    className="rounded-md border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-800"
                                   >
                                     <option value="Critical">Critical</option>
                                     <option value="High">High</option>
@@ -2354,21 +2726,20 @@ export default function App() {
                                   <button
                                     type="button"
                                     onClick={() => setShowCvssModal(true)}
-                                    className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                                    className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 whitespace-nowrap"
                                   >
-                                    <Calculator className="h-3.5 w-3.5 text-sky-400" />
-                                    Open CVSS v3.1 / v4.0 Calculator
+                                    <Calculator className="h-3.5 w-3.5 text-slate-500" />
+                                    CVSS Calculator
                                   </button>
                                 </div>
                               </div>
                             )}
 
-                            {/* Affected Hosts / IPs Table per Finding (Crucial for 200-asset network scans) */}
-                            <div className="rounded-xl border border-slate-200 overflow-hidden">
-                              <div className="border-b border-slate-200 bg-slate-50 px-4 py-2.5 flex items-center justify-between">
-                                <span className="text-xs font-bold text-slate-800">
-                                  Affected Hosts / Endpoints Table (
-                                  {activeFinding.affectedHosts.length} Host(s))
+                            {/* Affected Hosts Section (Hairline Flat) */}
+                            <div className="border-t border-slate-100 pt-4 space-y-2">
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-semibold text-slate-700">
+                                  Affected Hosts ({activeFinding.affectedHosts.length})
                                 </span>
                                 <button
                                   type="button"
@@ -2397,39 +2768,39 @@ export default function App() {
                                   + Add Affected Host/IP
                                 </button>
                               </div>
-                              <div className="max-h-48 overflow-y-auto">
-                                <table className="w-full text-left border-collapse text-xs">
+                              <div className="max-h-48 overflow-auto">
+                                <table className="w-full text-left border-collapse text-xs table-fixed">
                                   <thead>
-                                    <tr className="border-b border-slate-200 bg-slate-50/50 text-[11px] text-slate-500">
-                                      <th className="py-2 px-4">Host IP / URL</th>
-                                      <th className="py-2 px-3">Port / Protocol</th>
-                                      <th className="py-2 px-3">Host Status</th>
-                                      <th className="py-2 px-4">
-                                        Verification Note
+                                    <tr className="border-b border-slate-100 text-[11px] text-slate-400">
+                                      <th className="py-2 pr-3 w-[44%] font-medium">Host IP / URL</th>
+                                      <th className="py-2 px-2 w-[16%] font-medium">Port</th>
+                                      <th className="py-2 px-2 w-[16%] font-medium">Status</th>
+                                      <th className="py-2 pl-2 w-[24%] font-medium">
+                                        Note
                                       </th>
                                     </tr>
                                   </thead>
-                                  <tbody className="divide-y divide-slate-200 font-mono">
+                                  <tbody className="divide-y divide-slate-100 font-mono">
                                     {activeFinding.affectedHosts.map((h, idx) => (
                                       <tr key={idx}>
-                                        <td className="py-2 px-4 font-semibold text-slate-900">
+                                        <td className="py-2 pr-3 font-medium text-slate-900 break-all">
                                           {h.ipOrUrl}
                                         </td>
-                                        <td className="py-2 px-3 text-slate-600">
+                                        <td className="py-2 px-2 text-slate-600 whitespace-nowrap">
                                           {h.portProtocol || '443/HTTPS'}
                                         </td>
-                                        <td className="py-2 px-3">
+                                        <td className="py-2 px-2 whitespace-nowrap">
                                           <span
                                             className={`font-semibold ${
                                               h.status === 'Closed'
-                                                ? 'text-emerald-700'
-                                                : 'text-red-700'
+                                                ? 'text-green-700'
+                                                : 'text-red-600'
                                             }`}
                                           >
                                             {h.status}
                                           </span>
                                         </td>
-                                        <td className="py-2 px-4 font-sans text-slate-600">
+                                        <td className="py-2 pl-2 font-sans text-slate-600 truncate" title={h.evidenceNote || ''}>
                                           {h.evidenceNote || '—'}
                                         </td>
                                       </tr>
@@ -2454,7 +2825,7 @@ export default function App() {
                                       description: e.target.value,
                                     })
                                   }
-                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 leading-relaxed"
+                                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900 leading-relaxed"
                                 />
                               </div>
 
@@ -2471,7 +2842,7 @@ export default function App() {
                                       businessImpact: e.target.value,
                                     })
                                   }
-                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 leading-relaxed"
+                                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900 leading-relaxed"
                                 />
                               </div>
 
@@ -2488,7 +2859,7 @@ export default function App() {
                                       stepsToReproduce: e.target.value,
                                     })
                                   }
-                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono text-slate-900 leading-relaxed"
+                                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-mono text-slate-900 leading-relaxed"
                                 />
                               </div>
 
@@ -2505,27 +2876,26 @@ export default function App() {
                                       remediation: e.target.value,
                                     })
                                   }
-                                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 leading-relaxed"
+                                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900 leading-relaxed"
                                 />
                               </div>
                             </div>
 
                             {/* Ordered PoC Evidence & In-Browser Annotator */}
-                            <div className="space-y-3 border-t border-slate-200 pt-4">
+                            <div className="space-y-3 border-t border-slate-100 pt-5">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div>
-                                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
-                                    Ordered Proof of Concept (PoC) Evidence (
-                                    {activeFinding.pocs.length})
+                                  <h3 className="text-xs font-semibold text-slate-900">
+                                    Proof of Concept ({activeFinding.pocs.length})
                                   </h3>
-                                  <p className="text-xs text-slate-500">
-                                    Click "Annotate / Redact PII" on any screenshot to draw red callout boxes or mask credentials before export.
+                                  <p className="text-xs text-slate-400">
+                                    Click Annotate on any screenshot to blur PII or highlight evidence.
                                   </p>
                                 </div>
 
-                                <label className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer">
+                                <label className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer">
                                   <Plus className="h-3.5 w-3.5" />
-                                  <span>Upload PoC Screenshot</span>
+                                  <span>Upload PoC</span>
                                   <input
                                     type="file"
                                     accept="image/*"
@@ -2564,7 +2934,7 @@ export default function App() {
                               </div>
 
                               {activeFinding.pocs.length === 0 ? (
-                                <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-xs text-slate-500">
+                                <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
                                   No PoC screenshots attached yet. Upload images above or ingest a structured PoC folder.
                                 </div>
                               ) : (
@@ -2572,28 +2942,28 @@ export default function App() {
                                   {activeFinding.pocs.map((poc) => (
                                     <div
                                       key={poc.id}
-                                      className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2"
+                                      className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-2"
                                     >
-                                      <div className="flex items-center justify-between text-xs">
-                                        <span className="font-mono font-bold text-slate-900 truncate">
-                                          PoC {poc.orderNumber} ({poc.filename})
+                                      <div className="flex items-center justify-between text-xs gap-2">
+                                        <span className="font-mono font-medium text-slate-700 truncate">
+                                          PoC {poc.orderNumber} · {poc.filename}
                                           {poc.annotations &&
                                             poc.annotations.length > 0 && (
-                                              <span className="ml-1.5 font-normal text-sky-700">
-                                                · {poc.annotations.length} layer(s)
+                                              <span className="ml-1.5 text-blue-600">
+                                                ({poc.annotations.length})
                                               </span>
                                             )}
                                         </span>
-                                        <div className="flex items-center gap-1.5 shrink-0">
+                                        <div className="flex items-center gap-1 shrink-0">
                                           <button
                                             type="button"
                                             onClick={() =>
                                               setAnnotatingPoc(poc)
                                             }
-                                            className="flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 whitespace-nowrap"
+                                            className="flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                                           >
-                                            <Edit3 className="h-3 w-3 text-sky-400" />
-                                            Annotate / Redact PII
+                                            <Edit3 className="h-3 w-3" />
+                                            Annotate
                                           </button>
                                           <button
                                             type="button"
@@ -2616,7 +2986,7 @@ export default function App() {
                                       <img
                                         src={poc.dataUrl}
                                         alt={poc.caption}
-                                        className="w-full h-40 object-cover rounded-lg border border-slate-300 bg-slate-950"
+                                        className="w-full h-44 object-contain rounded-md border border-slate-200 bg-slate-950"
                                       />
 
                                       <input
@@ -2636,7 +3006,7 @@ export default function App() {
                                           })
                                         }
                                         aria-label={`Caption for PoC ${poc.orderNumber}`}
-                                        className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                                        className="w-full rounded border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
                                       />
                                     </div>
                                   ))}
@@ -2681,7 +3051,7 @@ export default function App() {
                                           },
                                         })
                                       }
-                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900"
                                     />
                                   </div>
                                 )}
@@ -2706,7 +3076,7 @@ export default function App() {
                                             },
                                           })
                                         }
-                                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                        className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900"
                                       />
                                     </div>
                                     <div>
@@ -2728,7 +3098,7 @@ export default function App() {
                                             },
                                           })
                                         }
-                                        className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                        className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900"
                                       />
                                     </div>
                                   </>
@@ -2754,7 +3124,7 @@ export default function App() {
                                           },
                                         })
                                       }
-                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900"
                                     />
                                   </div>
                                 )}
@@ -2778,7 +3148,7 @@ export default function App() {
                                           },
                                         })
                                       }
-                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900"
                                     />
                                   </div>
                                 )}
@@ -2802,7 +3172,7 @@ export default function App() {
                                           },
                                         })
                                       }
-                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900"
                                     />
                                   </div>
                                 )}
@@ -2826,7 +3196,7 @@ export default function App() {
                                           },
                                         })
                                       }
-                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900"
                                     />
                                   </div>
                                 )}
@@ -2850,7 +3220,7 @@ export default function App() {
                                           },
                                         })
                                       }
-                                      className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900"
                                     />
                                   </div>
                                 )}
@@ -2917,7 +3287,7 @@ export default function App() {
                   ============================================================= */}
               {auditTab === 'scope' && (
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-                  <div className="lg:col-span-4 rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+                  <div className="lg:col-span-4 rounded-lg border border-slate-200 bg-white p-6 space-y-4">
                     <h3 className="text-sm font-bold text-slate-900">
                       Bulk Paste Scope Assets (IPs, Subnets, URLs, App Packages)
                     </h3>
@@ -2929,7 +3299,7 @@ export default function App() {
                       value={bulkScopeText}
                       onChange={(e) => setBulkScopeText(e.target.value)}
                       placeholder="10.40.5.10&#10;10.40.5.11&#10;https://checkout.apexfinserve.com"
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono text-slate-900"
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-mono text-slate-900"
                     />
                     <button
                       type="button"
@@ -2941,7 +3311,7 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="lg:col-span-8 rounded-xl border border-slate-200 bg-white overflow-hidden">
+                  <div className="lg:col-span-8 rounded-lg border border-slate-200 bg-white overflow-hidden">
                     <div className="border-b border-slate-200 bg-slate-50 px-6 py-4 flex flex-wrap items-center justify-between gap-4">
                       <div>
                         <h3 className="text-sm font-bold text-slate-900">
@@ -2958,7 +3328,7 @@ export default function App() {
                         onChange={(e) => setScopeSearch(e.target.value)}
                         placeholder="Search IP, hostname, or OS..."
                         aria-label="Search scope inventory"
-                        className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 w-60"
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 w-60"
                       />
                     </div>
 
@@ -2973,7 +3343,7 @@ export default function App() {
                             <th className="py-2.5 px-4">OS / Tech Stack</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-200 font-mono">
+                        <tbody className="divide-y divide-slate-100 font-mono">
                           {activeAudit.scopeAssets
                             .filter(
                               (s) =>
@@ -3019,7 +3389,7 @@ export default function App() {
                   ============================================================= */}
               {auditTab === 'compliance' && (
                 <div className="space-y-6">
-                  <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-5">
+                  <div className="rounded-lg border border-slate-200 bg-white p-6 space-y-5">
                     <div>
                       <h2 className="text-lg font-bold text-slate-900">
                         Configurable Scoring & Compliance Standards (Checkbox Selector)
@@ -3103,7 +3473,7 @@ export default function App() {
                                   },
                                 })
                               }
-                              className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-900"
+                              className="mt-1 h-4 w-4 rounded border-slate-200 text-slate-900"
                             />
                             <div>
                               <div className="text-sm font-bold text-slate-900">
@@ -3120,7 +3490,7 @@ export default function App() {
                   </div>
 
                   {/* Live Filtered Compliance Summary Matrix */}
-                  <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                  <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
                     <div className="border-b border-slate-200 bg-slate-50 px-6 py-4">
                       <h3 className="text-sm font-bold text-slate-900">
                         Live Compliance Alignment Matrix (Filtered to Checked Standards)
@@ -3158,7 +3528,7 @@ export default function App() {
                             )}
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-200">
+                        <tbody className="divide-y divide-slate-100">
                           {activeAudit.findings.map((f) => (
                             <tr key={f.id} className="hover:bg-slate-50">
                               <td className="py-3 px-4 font-mono font-bold text-slate-900">
@@ -3224,10 +3594,20 @@ export default function App() {
               {auditTab === 'deliverables' && (
                 <div className="space-y-6">
                   {/* Executive Narrative & Report Metadata Editor */}
-                  <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-                    <h3 className="text-sm font-bold text-slate-900">
-                      Report Executive Summary & Methodology Narrative (Embedded in .DOCX Deliverables)
-                    </h3>
+                  <div className="rounded-lg border border-slate-200 bg-white p-6 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <h3 className="text-sm font-bold text-slate-900">
+                        Report Executive Summary & Methodology Narrative (Embedded in .DOCX Deliverables)
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setMainSection('templates')}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                      >
+                        <FileText className="h-3.5 w-3.5 text-slate-500" />
+                        Customize in Template Studio
+                      </button>
+                    </div>
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -3242,7 +3622,7 @@ export default function App() {
                               reportVersion: e.target.value,
                             })
                           }
-                          className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono text-slate-900"
+                          className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-mono text-slate-900"
                         />
                       </div>
                       <div>
@@ -3258,7 +3638,7 @@ export default function App() {
                               leadAuditor: e.target.value,
                             })
                           }
-                          className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                          className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900"
                         />
                       </div>
                       <div>
@@ -3274,7 +3654,7 @@ export default function App() {
                               reviewerName: e.target.value,
                             })
                           }
-                          className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900"
+                          className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-900"
                         />
                       </div>
                     </div>
@@ -3291,14 +3671,14 @@ export default function App() {
                             executiveSummaryText: e.target.value,
                           })
                         }
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 leading-relaxed"
+                        className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900 leading-relaxed"
                       />
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                     {/* Template 1: Draft Report Template */}
-                    <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
+                    <div className="rounded-lg border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
                       <div className="space-y-2">
                         <div className="text-xs font-mono uppercase tracking-wider text-amber-700 font-semibold">
                           Word Template #1
@@ -3324,7 +3704,7 @@ export default function App() {
                             'draft'
                           )
                         }
-                        className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-900 hover:bg-slate-100"
+                        className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-900 hover:bg-slate-100"
                       >
                         <FileText className="h-4 w-4 text-amber-600" />
                         Download Draft Word Report (.DOCX)
@@ -3332,7 +3712,7 @@ export default function App() {
                     </div>
 
                     {/* Template 2: Formal VAPT Report Template */}
-                    <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
+                    <div className="rounded-lg border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
                       <div className="space-y-2">
                         <div className="text-xs font-mono uppercase tracking-wider text-sky-700 font-semibold">
                           Word Template #2
@@ -3356,13 +3736,13 @@ export default function App() {
                         }
                         className="w-full flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800"
                       >
-                        <FileText className="h-4 w-4 text-sky-400" />
+                        <FileText className="h-4 w-4 text-slate-300" />
                         Download Formal VAPT Report (.DOCX)
                       </button>
                     </div>
 
                     {/* Template 3: Final Closure Report Template */}
-                    <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
+                    <div className="rounded-lg border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
                       <div className="space-y-2">
                         <div className="text-xs font-mono uppercase tracking-wider text-emerald-700 font-semibold">
                           Word Template #3 (Post-100% Closure)
@@ -3397,7 +3777,7 @@ export default function App() {
 
                   {/* Multi-Sheet Excel Tracker & Print PDF Card */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
+                    <div className="rounded-lg border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
                       <div className="space-y-2">
                         <div className="text-xs font-mono uppercase tracking-wider text-emerald-700 font-semibold">
                           3-Sheet SheetJS Engine
@@ -3429,7 +3809,7 @@ export default function App() {
                       </button>
                     </div>
 
-                    <div className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
+                    <div className="rounded-lg border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
                       <div className="space-y-2">
                         <div className="text-xs font-mono uppercase tracking-wider text-slate-500 font-semibold">
                           Executive Print Layout
@@ -3444,7 +3824,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => window.print()}
-                        className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-xs font-semibold text-slate-900 hover:bg-slate-100"
+                        className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-900 hover:bg-slate-100"
                       >
                         <Printer className="h-4 w-4" />
                         Print / Save Executive PDF View
@@ -3454,6 +3834,22 @@ export default function App() {
                 </div>
               )}
             </div>
+          )}
+
+          {/* =================================================================
+              SECTION 2B: REPORT TEMPLATE STUDIO
+              ================================================================= */}
+          {mainSection === 'templates' && (
+            <ReportTemplateStudio
+              clients={state.clients}
+              audits={state.audits}
+              branding={state.branding}
+              customTemplates={customReportTemplates}
+              activeAuditId={activeAudit?.id}
+              onSaveTemplate={handleSaveReportTemplate}
+              onDeleteTemplate={handleDeleteReportTemplate}
+              onOpenBrandingSettings={() => setMainSection('branding')}
+            />
           )}
 
           {/* =================================================================
@@ -3480,14 +3876,14 @@ export default function App() {
                       onChange={(e) => setLibrarySearch(e.target.value)}
                       placeholder="Search knowledge base..."
                       aria-label="Search vulnerability knowledge base"
-                      className="rounded-lg border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 w-56"
+                      className="rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 w-56"
                     />
                   </div>
                   <select
                     value={libraryCategoryFilter}
                     onChange={(e) => setLibraryCategoryFilter(e.target.value)}
                     aria-label="Filter library by assessment category"
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800"
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800"
                   >
                     <option value="ALL">All Categories</option>
                     {ASSESSMENT_TYPES.map((t) => (
@@ -3507,61 +3903,151 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {state.library
-                  .filter((item) => {
-                    if (
-                      libraryCategoryFilter !== 'ALL' &&
-                      item.category !== libraryCategoryFilter
-                    ) {
-                      return false;
-                    }
-                    if (librarySearch.trim()) {
-                      const q = librarySearch.toLowerCase();
-                      return (
-                        item.title.toLowerCase().includes(q) ||
-                        item.description.toLowerCase().includes(q)
-                      );
-                    }
-                    return true;
-                  })
-                  .map((item) => (
-                    <div
-                      key={item.id}
-                      className="rounded-xl border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4"
-                    >
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between text-xs font-mono text-slate-500">
-                          <span>{item.category}</span>
-                          <span
-                            className={`rounded px-2 py-0.5 text-[11px] font-mono font-bold tabular-nums ${
-                              SEVERITY_BADGE_CLASS[item.severity]
+              {(() => {
+                const visibleLibraryItems = state.library.filter((item) => {
+                  if (
+                    libraryCategoryFilter !== 'ALL' &&
+                    item.category !== libraryCategoryFilter
+                  ) {
+                    return false;
+                  }
+                  if (librarySearch.trim()) {
+                    const q = librarySearch.toLowerCase();
+                    return (
+                      item.title.toLowerCase().includes(q) ||
+                      item.description.toLowerCase().includes(q)
+                    );
+                  }
+                  return true;
+                });
+                const visibleIds = visibleLibraryItems.map((i) => i.id);
+                const allVisibleSelected =
+                  visibleIds.length > 0 &&
+                  visibleIds.every((id) => selectedLibraryIds.includes(id));
+
+                return (
+                  <div className="space-y-4">
+                    {selectedLibraryIds.length > 0 && (
+                      <div className="rounded-lg border border-slate-300 bg-slate-50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5 text-xs">
+                          <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                            {selectedLibraryIds.length} selected
+                          </span>
+                          <span aria-hidden="true" className="text-slate-300">
+                            ·
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (allVisibleSelected) {
+                                setSelectedLibraryIds((prev) =>
+                                  prev.filter((id) => !visibleIds.includes(id))
+                                );
+                              } else {
+                                setSelectedLibraryIds((prev) =>
+                                  Array.from(new Set([...prev, ...visibleIds]))
+                                );
+                              }
+                            }}
+                            className="font-medium text-slate-700 hover:text-slate-900 hover:underline whitespace-nowrap"
+                          >
+                            {allVisibleSelected
+                              ? 'Unselect Visible'
+                              : `Select Visible (${visibleIds.length})`}
+                          </button>
+                          <span aria-hidden="true" className="text-slate-300">
+                            ·
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedLibraryIds([])}
+                            className="font-medium text-slate-600 hover:text-slate-900 hover:underline whitespace-nowrap"
+                          >
+                            Clear
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const picked = state.library.filter((i) =>
+                              selectedLibraryIds.includes(i.id)
+                            );
+                            if (picked.length > 0) {
+                              setLibraryInsertItems(picked);
+                            }
+                          }}
+                          className="rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 transition-colors whitespace-nowrap tabular-nums"
+                        >
+                          Add Selected ({selectedLibraryIds.length}) to Report
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                      {visibleLibraryItems.map((item) => {
+                        const isChecked = selectedLibraryIds.includes(item.id);
+                        return (
+                          <div
+                            key={item.id}
+                            className={`rounded-lg border p-6 flex flex-col justify-between space-y-4 transition-colors ${
+                              isChecked
+                                ? 'border-slate-900 bg-slate-50/70'
+                                : 'border-slate-200 bg-white'
                             }`}
                           >
-                            {item.severity.toUpperCase()} {item.cvssScore.toFixed(1)}
-                          </span>
-                        </div>
-                        <h3 className="text-base font-bold text-slate-900">
-                          {item.title}
-                        </h3>
-                        <p className="text-xs text-slate-600 line-clamp-3">
-                          {item.description}
-                        </p>
-                        <div className="text-[11px] font-mono text-slate-500 pt-1">
-                          {item.compliance.owasp} · {item.compliance.cweId}
-                        </div>
-                      </div>
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between gap-2 text-xs font-mono text-slate-500">
+                                <label className="inline-flex items-center gap-2 cursor-pointer min-w-0">
+                                  <input
+                                    type="checkbox"
+                                    checked={isChecked}
+                                    onChange={(e) => {
+                                      setSelectedLibraryIds((prev) =>
+                                        e.target.checked
+                                          ? [...prev, item.id]
+                                          : prev.filter((id) => id !== item.id)
+                                      );
+                                    }}
+                                    aria-label={`Select ${item.title}`}
+                                    className="rounded border-slate-300 text-slate-900 shrink-0"
+                                  />
+                                  <span className="truncate">{item.category}</span>
+                                </label>
+                                <span
+                                  className={`rounded px-2 py-0.5 text-[11px] font-mono font-bold tabular-nums shrink-0 ${
+                                    SEVERITY_BADGE_CLASS[item.severity]
+                                  }`}
+                                >
+                                  {item.severity.toUpperCase()}{' '}
+                                  {item.cvssScore.toFixed(1)}
+                                </span>
+                              </div>
+                              <h3 className="text-base font-bold text-slate-900">
+                                {item.title}
+                              </h3>
+                              <p className="text-xs text-slate-600 line-clamp-3">
+                                {item.description}
+                              </p>
+                              <div className="text-[11px] font-mono text-slate-500 pt-1">
+                                {item.compliance.owasp} · {item.compliance.cweId}
+                              </div>
+                            </div>
 
-                      <button
-                        type="button"
-                        onClick={() => handleInsertLibraryItemToAudit(item)}
-                        className="w-full rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
-                      >
-                        Insert into "{activeAudit?.title}"
-                      </button>
+                            <button
+                              type="button"
+                              onClick={() => handleInsertLibraryItemToAudit(item)}
+                              className="w-full rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 transition-colors"
+                            >
+                              Add to Report
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
-                  ))}
-              </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
 
@@ -3579,7 +4065,7 @@ export default function App() {
                 </p>
               </div>
 
-              <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
+              <div className="rounded-lg border border-slate-200 bg-white p-6 space-y-4">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -3597,7 +4083,7 @@ export default function App() {
                           },
                         })
                       }
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
                     />
                   </div>
                   <div>
@@ -3616,7 +4102,7 @@ export default function App() {
                           },
                         })
                       }
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono text-slate-900"
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs font-mono text-slate-900"
                     />
                   </div>
                   <div>
@@ -3635,7 +4121,7 @@ export default function App() {
                           },
                         })
                       }
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
                     />
                   </div>
                   <div>
@@ -3654,7 +4140,7 @@ export default function App() {
                           },
                         })
                       }
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                      className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
                     />
                   </div>
                 </div>
@@ -3675,7 +4161,7 @@ export default function App() {
                         },
                       })
                     }
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900"
                   >
                     <option value="STRICTLY CONFIDENTIAL">
                       STRICTLY CONFIDENTIAL
@@ -3703,7 +4189,7 @@ export default function App() {
                         },
                       })
                     }
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
                   />
                 </div>
               </div>
@@ -3754,26 +4240,81 @@ export default function App() {
         >
           <form
             onSubmit={handleCreateNewAudit}
-            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4"
+            className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-6 shadow-xl space-y-4"
           >
             <h2 className="text-base font-bold text-slate-900">
               Create New VAPT Audit Engagement
             </h2>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Client Organization
-              </label>
-              <select
-                value={newAuditClientId}
-                onChange={(e) => setNewAuditClientId(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Client Organization
+                </label>
+                <span className="text-[11px] font-mono text-slate-400">
+                  Selected:{' '}
+                  <strong className="text-slate-700">
+                    {clientById.get(newAuditClientId)?.name || 'None'}
+                  </strong>
+                </span>
+              </div>
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  type="text"
+                  value={newAuditClientSearch}
+                  onChange={(e) => setNewAuditClientSearch(e.target.value)}
+                  placeholder={`Search ${state.clients.length} client organization(s)...`}
+                  aria-label="Search client for new engagement"
+                  className="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900"
+                />
+              </div>
+              <div
+                role="listbox"
+                aria-label="Matching client organizations"
+                className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100"
               >
-                {state.clients.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+                {matchingNewAuditClients.visible.length === 0 ? (
+                  <div className="px-3 py-3 text-xs text-slate-400 text-center">
+                    No matching clients.
+                  </div>
+                ) : (
+                  matchingNewAuditClients.visible.map((c) => {
+                    const selected = c.id === newAuditClientId;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        onClick={() => setNewAuditClientId(c.id)}
+                        className={`w-full flex items-center justify-between px-3 py-2 text-left text-xs transition-colors ${
+                          selected
+                            ? 'bg-slate-900 text-white'
+                            : 'hover:bg-slate-50 text-slate-800'
+                        }`}
+                      >
+                        <div className="min-w-0 truncate">
+                          <span className="font-semibold">{c.name}</span>
+                          <span
+                            className={`ml-2 text-[11px] ${
+                              selected ? 'text-slate-300' : 'text-slate-400'
+                            }`}
+                          >
+                            {c.industry}
+                          </span>
+                        </div>
+                        {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+              {matchingNewAuditClients.total > matchingNewAuditClients.visible.length && (
+                <div className="text-[11px] font-mono text-slate-400">
+                  Showing {matchingNewAuditClients.visible.length} of{' '}
+                  {matchingNewAuditClients.total} clients — type to narrow results
+                </div>
+              )}
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -3785,7 +4326,7 @@ export default function App() {
                 value={newAuditTitle}
                 onChange={(e) => setNewAuditTitle(e.target.value)}
                 placeholder="e.g., Core Payment Gateway API Security VAPT"
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div>
@@ -3797,7 +4338,7 @@ export default function App() {
                 onChange={(e) =>
                   setNewAuditType(e.target.value as AssessmentType)
                 }
-                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900"
               >
                 {ASSESSMENT_TYPES.map((t) => (
                   <option key={t} value={t}>
@@ -3810,7 +4351,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setShowNewAuditModal(false)}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
               >
                 Cancel
               </button>
@@ -3834,7 +4375,7 @@ export default function App() {
         >
           <form
             onSubmit={handleCreateNewClient}
-            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4"
+            className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-6 shadow-xl space-y-4"
           >
             <h2 className="text-base font-bold text-slate-900">
               Add New Client Organization
@@ -3849,7 +4390,7 @@ export default function App() {
                 value={newClientName}
                 onChange={(e) => setNewClientName(e.target.value)}
                 placeholder="e.g., Horizon Digital Bank Ltd."
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div>
@@ -3860,7 +4401,7 @@ export default function App() {
                 type="text"
                 value={newClientIndustry}
                 onChange={(e) => setNewClientIndustry(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div>
@@ -3872,14 +4413,14 @@ export default function App() {
                 value={newClientContact}
                 onChange={(e) => setNewClientContact(e.target.value)}
                 placeholder="e.g., Priya Nair (CISO)"
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setShowNewClientModal(false)}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
               >
                 Cancel
               </button>
@@ -3903,7 +4444,7 @@ export default function App() {
         >
           <form
             onSubmit={handleCreateCustomLibraryItem}
-            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4"
+            className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-6 shadow-xl space-y-4"
           >
             <h2 className="text-base font-bold text-slate-900">
               Create Standardized Vulnerability Template
@@ -3918,7 +4459,7 @@ export default function App() {
                 value={newLibTitle}
                 onChange={(e) => setNewLibTitle(e.target.value)}
                 placeholder="e.g., OAuth2 Redirect URI Open Redirect & Token Leakage"
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div className="grid grid-cols-2 gap-3">
@@ -3931,7 +4472,7 @@ export default function App() {
                   onChange={(e) =>
                     setNewLibCategory(e.target.value as AssessmentType)
                   }
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900"
                 >
                   {ASSESSMENT_TYPES.map((t) => (
                     <option key={t} value={t}>
@@ -3949,7 +4490,7 @@ export default function App() {
                   onChange={(e) =>
                     setNewLibSeverity(e.target.value as SeverityLevel)
                   }
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900"
                 >
                   <option value="Critical">Critical</option>
                   <option value="High">High</option>
@@ -3966,7 +4507,7 @@ export default function App() {
                 rows={2}
                 value={newLibDesc}
                 onChange={(e) => setNewLibDesc(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div>
@@ -3977,7 +4518,7 @@ export default function App() {
                 rows={2}
                 value={newLibImpact}
                 onChange={(e) => setNewLibImpact(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div>
@@ -3988,14 +4529,14 @@ export default function App() {
                 rows={2}
                 value={newLibRemediation}
                 onChange={(e) => setNewLibRemediation(e.target.value)}
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setShowNewLibraryModal(false)}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
               >
                 Cancel
               </button>
@@ -4031,6 +4572,52 @@ export default function App() {
         onToggleSidebarCollapse={() => setSidebarCollapsed((c) => !c)}
         onInsertLibraryItem={handleInsertLibraryItemToAudit}
       />
+
+      {/* Knowledge Base → Add to Report Target Picker & Next-Step Modal */}
+      <AddLibraryToReportModal
+        items={libraryInsertItems}
+        clients={state.clients}
+        audits={state.audits}
+        defaultClientId={lastLibraryTargetClientId || selectedClientId}
+        defaultAuditId={lastLibraryTargetAuditId || selectedAuditId}
+        onClose={() => setLibraryInsertItems([])}
+        onConfirmInsert={handleConfirmInsertLibraryItems}
+        onOpenFinding={handleOpenInsertedFinding}
+        onAddNewVulnToReport={handleAddNewVulnToReport}
+      />
+
+      {/* Undo Toast for Finding Delete / Bulk Status / Bulk Severity */}
+      {undoSnapshot && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-50 no-print flex items-center gap-3 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2.5 text-xs text-white shadow-lg"
+        >
+          <span className="font-medium tabular-nums">{undoSnapshot.label}</span>
+          <button
+            type="button"
+            onClick={handleUndoLastFindingChange}
+            className="inline-flex items-center gap-1 rounded bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-900 hover:bg-slate-100 transition-colors whitespace-nowrap"
+          >
+            <RotateCcw className="h-3 w-3" />
+            Undo
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss undo notice"
+            onClick={() => {
+              if (undoTimerRef.current !== null) {
+                window.clearTimeout(undoTimerRef.current);
+                undoTimerRef.current = null;
+              }
+              setUndoSnapshot(null);
+            }}
+            className="rounded p-1 text-slate-400 hover:text-white transition-colors"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

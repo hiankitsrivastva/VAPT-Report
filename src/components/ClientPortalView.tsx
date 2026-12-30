@@ -1,6 +1,5 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
-  ShieldCheck,
   Download,
   FileText,
   FileSpreadsheet,
@@ -13,15 +12,24 @@ import {
   ArrowLeft,
   Copy,
   Check,
+  Search,
+  Building2,
+  ChevronLeft,
+  ChevronRight,
+  History,
+  X,
 } from 'lucide-react';
 import {
   ClientOrganization,
   Audit,
+  AuditStage,
+  AssessmentType,
   BrandingSettings,
   Finding,
   SeverityLevel,
 } from '../types/vapt';
 import { computeClosureReadiness } from '../utils/cvss';
+import { paginateItems } from '../utils/portfolioScale';
 import {
   SEVERITY_SOFT_CARD_CLASS,
   SEVERITY_TEXT_CLASS,
@@ -30,6 +38,10 @@ import {
   generateWordReportDocx,
   generateExcelTrackerXlsx,
 } from '../utils/reportExporter';
+import {
+  buildAuditSnapshotAtIteration,
+  getRetestIterationHistorySummaries,
+} from '../utils/iterationSnapshot';
 
 interface ClientPortalViewProps {
   client: ClientOrganization;
@@ -78,9 +90,220 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
   const [copiedLink, setCopiedLink] = useState(false);
   const [pinVerified, setPinVerified] = useState(true);
   const [pinInput, setPinInput] = useState('');
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [switcherQuery, setSwitcherQuery] = useState('');
+  const switcherRef = useRef<HTMLDivElement>(null);
+  const switcherInputRef = useRef<HTMLInputElement>(null);
+
+  // Scalable Concurrent Engagements table controls
+  const [auditSearchQuery, setAuditSearchQuery] = useState('');
+  const [auditStageFilter, setAuditStageFilter] = useState<'ALL' | AuditStage>('ALL');
+  const [auditTypeFilter, setAuditTypeFilter] = useState<'ALL' | AssessmentType>('ALL');
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditPageSize, setAuditPageSize] = useState(5);
+
+  // Stage 2 Iteration History modal state
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const [lastDownloadedKey, setLastDownloadedKey] = useState<string | null>(
+    null
+  );
+  const downloadTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setSelectedAuditId(clientAudits[0]?.id || '');
+    setExpandedFindingId(clientAudits[0]?.findings[0]?.id || null);
+    setRequestedBy(client.primaryContactName);
+    setAuditSearchQuery('');
+    setAuditStageFilter('ALL');
+    setAuditTypeFilter('ALL');
+    setAuditPage(1);
+  }, [client.id, client.primaryContactName, clientAudits]);
+
+  useEffect(() => {
+    setAuditPage(1);
+  }, [auditSearchQuery, auditStageFilter, auditTypeFilter, auditPageSize]);
+
+  useEffect(() => {
+    if (!switcherOpen) return;
+    setTimeout(() => switcherInputRef.current?.focus(), 10);
+    const onDocClick = (e: MouseEvent) => {
+      if (
+        switcherRef.current &&
+        !switcherRef.current.contains(e.target as Node)
+      ) {
+        setSwitcherOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSwitcherOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [switcherOpen]);
+
+  const { visibleSwitcherClients, totalMatchingClients } = useMemo(() => {
+    const q = switcherQuery.trim().toLowerCase();
+    const matches = q
+      ? clients.filter(
+          (c) =>
+            c.name.toLowerCase().includes(q) ||
+            c.industry.toLowerCase().includes(q) ||
+            c.primaryContactName.toLowerCase().includes(q)
+        )
+      : clients;
+    return {
+      visibleSwitcherClients: matches.slice(0, 15),
+      totalMatchingClients: matches.length,
+    };
+  }, [clients, switcherQuery]);
 
   const activeAudit =
     clientAudits.find((a) => a.id === selectedAuditId) || clientAudits[0];
+
+  useEffect(() => {
+    setHistoryModalOpen(false);
+    setLastDownloadedKey(null);
+  }, [activeAudit?.id]);
+
+  useEffect(() => {
+    if (!historyModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setHistoryModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [historyModalOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (downloadTimerRef.current !== null) {
+        window.clearTimeout(downloadTimerRef.current);
+      }
+    };
+  }, []);
+
+  const iterationHistory = useMemo(
+    () => (activeAudit ? getRetestIterationHistorySummaries(activeAudit) : []),
+    [activeAudit]
+  );
+
+  const markDownloaded = (key: string) => {
+    setLastDownloadedKey(key);
+    if (downloadTimerRef.current !== null) {
+      window.clearTimeout(downloadTimerRef.current);
+    }
+    downloadTimerRef.current = window.setTimeout(() => {
+      setLastDownloadedKey((prev) => (prev === key ? null : prev));
+    }, 2500);
+  };
+
+  const handleSnapshotDownload = (
+    iterationNumber: number,
+    format: 'docx' | 'xlsx'
+  ) => {
+    if (!activeAudit) return;
+    const snapshot = buildAuditSnapshotAtIteration(activeAudit, iterationNumber);
+    if (format === 'docx') {
+      void generateWordReportDocx(snapshot, client, branding, 'draft');
+    } else {
+      generateExcelTrackerXlsx(snapshot, client, branding);
+    }
+    markDownloaded(`${iterationNumber}-${format}`);
+  };
+
+  const auditRows = useMemo(() => {
+    return clientAudits.map((aud) => {
+      const readiness = computeClosureReadiness(
+        aud.findings,
+        aud.riskAcceptedOverride
+      );
+      let openCriticalCount = 0;
+      let openHighCount = 0;
+      let pendingRetestCount = 0;
+      for (const f of aud.findings) {
+        if (f.currentStatus !== 'Closed') {
+          if (f.severity === 'Critical') openCriticalCount++;
+          else if (f.severity === 'High') openHighCount++;
+        }
+        if (f.clientRetestRequest?.pending) pendingRetestCount++;
+      }
+      return {
+        audit: aud,
+        readiness,
+        openCriticalCount,
+        openHighCount,
+        pendingRetestCount,
+      };
+    });
+  }, [clientAudits]);
+
+  const stageCounts = useMemo(() => {
+    const counts: Record<'ALL' | AuditStage, number> = {
+      ALL: auditRows.length,
+      'Stage 1': 0,
+      'Stage 2': 0,
+      Closed: 0,
+    };
+    for (const row of auditRows) {
+      counts[row.audit.stage]++;
+    }
+    return counts;
+  }, [auditRows]);
+
+  const availableAssessmentTypes = useMemo(() => {
+    const set = new Set<AssessmentType>();
+    for (const aud of clientAudits) {
+      set.add(aud.assessmentType);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [clientAudits]);
+
+  const filteredAuditRows = useMemo(() => {
+    const q = auditSearchQuery.trim().toLowerCase();
+    return auditRows.filter(({ audit }) => {
+      if (auditStageFilter !== 'ALL' && audit.stage !== auditStageFilter) {
+        return false;
+      }
+      if (
+        auditTypeFilter !== 'ALL' &&
+        audit.assessmentType !== auditTypeFilter
+      ) {
+        return false;
+      }
+      if (q) {
+        const hay = `${audit.title} ${audit.assessmentType} ${audit.reportVersion} ${audit.leadAuditor}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [auditRows, auditSearchQuery, auditStageFilter, auditTypeFilter]);
+
+  const auditPagination = useMemo(
+    () => paginateItems(filteredAuditRows, auditPage, auditPageSize),
+    [filteredAuditRows, auditPage, auditPageSize]
+  );
+
+  const isSelectedVisibleOnPage = Boolean(
+    activeAudit &&
+      auditPagination.pageItems.some((r) => r.audit.id === activeAudit.id)
+  );
+
+  const handleJumpToSelectedAudit = () => {
+    if (!activeAudit) return;
+    setAuditSearchQuery('');
+    setAuditStageFilter('ALL');
+    setAuditTypeFilter('ALL');
+    const idx = auditRows.findIndex((r) => r.audit.id === activeAudit.id);
+    if (idx >= 0) {
+      setAuditPage(Math.floor(idx / auditPageSize) + 1);
+    } else {
+      setAuditPage(1);
+    }
+  };
 
   const shareableUrl = `${window.location.origin}/portal/${client.portalToken}`;
 
@@ -172,57 +395,134 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
-      {/* Top Bar Contract (3 zones separated by gap-8) */}
-      <header className="flex items-center justify-between gap-3 sm:gap-8 px-4 sm:px-6 py-4 border-b border-slate-200 bg-slate-900 text-white">
+      {/* Crisp Minimal Light Portal Top Bar */}
+      <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 px-4 sm:px-6 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
         <a
           href="#portal"
           onClick={(e) => {
             e.preventDefault();
           }}
-          className="text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap truncate max-w-[195px] sm:max-w-none"
+          className="text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap truncate max-w-[210px] sm:max-w-none"
         >
-          {branding.auditFirmName} — Client Portal
+          {branding.auditFirmName}
         </a>
 
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-300">
-          {clients.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => {
-                onSelectClient(c.id);
-                setSelectedAuditId('');
-              }}
-              className={`hover:text-white transition-colors whitespace-nowrap shrink-0 ${
-                c.id === client.id ? 'text-white underline underline-offset-4' : ''
-              }`}
-            >
-              {c.name}
-            </button>
-          ))}
-        </nav>
+        {/* Searchable Client Switcher (Scales cleanly to 100+ clients) */}
+        <div ref={switcherRef} className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setSwitcherOpen((prev) => !prev);
+              setSwitcherQuery('');
+            }}
+            aria-haspopup="listbox"
+            aria-expanded={switcherOpen}
+            aria-label="Switch preview client"
+            className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 transition-colors max-w-[260px] sm:max-w-[320px]"
+          >
+            <Building2 className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+            <span className="truncate font-semibold">{client.name}</span>
+            {clients.length > 1 && (
+              <span className="hidden sm:inline font-mono text-[10px] text-slate-400 shrink-0">
+                ({clients.length})
+              </span>
+            )}
+            <ChevronDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+          </button>
 
-        <div className="flex items-center gap-3 shrink-0">
+          {switcherOpen && (
+            <div
+              role="dialog"
+              aria-label="Select client portal"
+              className="absolute left-1/2 -translate-x-1/2 sm:left-0 sm:translate-x-0 mt-1.5 w-[300px] sm:w-[340px] rounded-lg border border-slate-200 bg-white shadow-xl z-40 overflow-hidden"
+            >
+              <div className="flex items-center gap-2 border-b border-slate-100 px-3 py-2">
+                <Search className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                <input
+                  ref={switcherInputRef}
+                  type="text"
+                  value={switcherQuery}
+                  onChange={(e) => setSwitcherQuery(e.target.value)}
+                  placeholder={`Search ${clients.length} clients...`}
+                  aria-label="Search clients in portal switcher"
+                  className="flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                />
+              </div>
+
+              <div
+                role="listbox"
+                className="max-h-72 overflow-y-auto divide-y divide-slate-100"
+              >
+                {visibleSwitcherClients.length === 0 ? (
+                  <div className="px-3 py-6 text-center text-xs text-slate-500">
+                    No clients matching "{switcherQuery}".
+                  </div>
+                ) : (
+                  visibleSwitcherClients.map((c) => {
+                    const isCurrent = c.id === client.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isCurrent}
+                        onClick={() => {
+                          onSelectClient(c.id);
+                          setSelectedAuditId('');
+                          setSwitcherOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left transition-colors ${
+                          isCurrent ? 'bg-slate-100' : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-slate-900 truncate">
+                            {c.name}
+                          </div>
+                          <div className="text-[11px] text-slate-400 truncate">
+                            {c.industry} · {c.primaryContactName}
+                          </div>
+                        </div>
+                        {isCurrent && (
+                          <Check className="h-3.5 w-3.5 text-slate-900 shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="border-t border-slate-100 bg-slate-50 px-3 py-1.5 text-[11px] font-mono text-slate-500 flex items-center justify-between">
+                <span>
+                  Showing {visibleSwitcherClients.length} of {totalMatchingClients}
+                </span>
+                <span>Esc to close</span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={onExitPortal}
-            className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-slate-900 bg-white rounded-lg hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0"
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            Exit Client Preview
+            Exit Preview
           </button>
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-6 py-8 space-y-8">
-        {/* Client Header & Shareable Link Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-6">
+      <main className="mx-auto max-w-6xl px-5 sm:px-8 py-8 space-y-8">
+        {/* Client Header & Actions */}
+        <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-6">
           <div>
-            <div className="text-xs font-mono text-slate-500">
-              /portal/{client.portalToken} · Access PIN: {client.portalPin || 'None'} · Primary CISO Contact: {client.primaryContactName}
+            <div className="text-xs font-mono text-slate-400">
+              /portal/{client.portalToken} · PIN {client.portalPin || 'None'} · {client.primaryContactName}
             </div>
-            <h1 className="text-2xl font-bold text-slate-900 mt-1">
-              {client.name} — Multi-Audit Security & Retesting Portal
+            <h1 className="text-2xl font-bold tracking-tight text-slate-900 mt-1">
+              {client.name}
             </h1>
           </div>
 
@@ -230,24 +530,24 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
             <button
               type="button"
               onClick={handleCopyPortalLink}
-              className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+              className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
             >
               {copiedLink ? (
                 <>
-                  <Check className="h-3.5 w-3.5 text-emerald-600" />
-                  Copied Portal Link
+                  <Check className="h-3.5 w-3.5 text-green-700" />
+                  Link Copied
                 </>
               ) : (
                 <>
-                  <Copy className="h-3.5 w-3.5 text-slate-600" />
-                  Copy Shareable Portal Link
+                  <Copy className="h-3.5 w-3.5 text-slate-500" />
+                  Copy Link
                 </>
               )}
             </button>
             <button
               type="button"
               onClick={() => setPinVerified(false)}
-              className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 whitespace-nowrap"
+              className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
             >
               <Lock className="h-3.5 w-3.5" />
               Test PIN Lock Screen
@@ -255,66 +555,330 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
           </div>
         </div>
 
-        {/* Multi-Audit Selector Tabs for the Organization */}
-        <div className="space-y-3">
-          <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-            Concurrent Engagements for {client.name} ({clientAudits.length} Audits)
+        {/* Always-On Scalable Concurrent Engagements Table (Handles 1 to 50+ Audits) */}
+        <div className="rounded-lg border border-slate-200 bg-white overflow-hidden">
+          {/* Compact Header */}
+          <div className="border-b border-slate-100 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <h2 className="text-sm font-semibold text-slate-900 whitespace-nowrap">
+                Concurrent Engagements
+              </h2>
+              <span className="font-mono text-xs tabular-nums text-slate-400">
+                ({clientAudits.length})
+              </span>
+              <span className="text-slate-300 hidden sm:inline">·</span>
+              <span className="text-xs text-slate-500 truncate max-w-[320px]">
+                Viewing:{' '}
+                <strong className="font-medium text-slate-900">
+                  {activeAudit.title}
+                </strong>
+              </span>
+            </div>
+
+            {!isSelectedVisibleOnPage && (
+              <button
+                type="button"
+                onClick={handleJumpToSelectedAudit}
+                className="text-xs font-medium text-slate-700 hover:text-slate-950 underline underline-offset-2 whitespace-nowrap shrink-0"
+              >
+                Jump to selected
+              </button>
+            )}
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {clientAudits.map((aud) => {
-              const audReady = computeClosureReadiness(
-                aud.findings,
-                aud.riskAcceptedOverride
-              );
-              const isSelected = aud.id === activeAudit.id;
-              return (
-                <button
-                  key={aud.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedAuditId(aud.id);
-                    setExpandedFindingId(aud.findings[0]?.id || null);
-                  }}
-                  className={`text-left rounded-xl border p-4 transition-all ${
-                    isSelected
-                      ? 'border-slate-900 bg-white shadow-sm ring-1 ring-slate-900'
-                      : 'border-slate-200 bg-white hover:border-slate-300'
-                  }`}
-                >
-                  <div className="text-xs text-slate-500 flex items-center justify-between">
-                    <span>{aud.assessmentType}</span>
-                    <span className="font-mono font-semibold text-slate-800">
-                      {aud.stage === 'Stage 2'
-                        ? `Stage 2 — Retest #${aud.currentIteration}`
-                        : aud.stage}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 text-sm font-bold text-slate-900">
-                    {aud.title}
-                  </div>
-                  <div className="mt-3 flex items-center justify-between text-xs text-slate-600 font-mono tabular-nums">
-                    <span>{aud.scopeAssets.length} In-Scope Assets</span>
-                    <span>
-                      {audReady.closedCount}/{audReady.total} Closed ({audReady.percentage}%)
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
+
+          {/* Stage Tabs + Search + Assessment Type Filter */}
+          <div className="border-b border-slate-100 bg-slate-50/50 px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label="Filter engagements by lifecycle stage"
+              className="inline-flex flex-wrap items-center gap-1 rounded-md bg-slate-100 p-0.5"
+            >
+              {(['ALL', 'Stage 1', 'Stage 2', 'Closed'] as const).map((st) => {
+                const isActive = auditStageFilter === st;
+                const label = st === 'ALL' ? 'All' : st;
+                return (
+                  <button
+                    key={st}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => setAuditStageFilter(st)}
+                    className={`px-2.5 py-1 rounded text-xs transition-colors whitespace-nowrap tabular-nums ${
+                      isActive
+                        ? 'bg-white text-slate-900 font-semibold shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900 font-medium'
+                    }`}
+                  >
+                    {label} ({stageCounts[st]})
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                <input
+                  type="text"
+                  value={auditSearchQuery}
+                  onChange={(e) => setAuditSearchQuery(e.target.value)}
+                  placeholder="Search audit, type, or auditor..."
+                  aria-label="Search client engagements"
+                  className="w-56 rounded-md border border-slate-200 bg-white pl-8 pr-7 py-1.5 text-xs text-slate-900 placeholder:text-slate-400"
+                />
+                {auditSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setAuditSearchQuery('')}
+                    aria-label="Clear engagement search"
+                    className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <select
+                value={auditTypeFilter}
+                onChange={(e) =>
+                  setAuditTypeFilter(e.target.value as 'ALL' | AssessmentType)
+                }
+                aria-label="Filter engagements by assessment type"
+                className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+              >
+                <option value="ALL">All Types</option>
+                {availableAssessmentTypes.map((type) => (
+                  <option key={type} value={type}>
+                    {type}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Compact Selectable Table */}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-100 text-[11px] font-medium text-slate-400">
+                  <th className="py-2.5 pl-5 pr-3 font-medium whitespace-nowrap">
+                    Engagement
+                  </th>
+                  <th className="py-2.5 px-3 font-medium whitespace-nowrap">
+                    Stage
+                  </th>
+                  <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">
+                    Assets
+                  </th>
+                  <th className="py-2.5 px-3 text-right font-medium whitespace-nowrap">
+                    Open C / H
+                  </th>
+                  <th className="py-2.5 pl-3 pr-5 text-right font-medium whitespace-nowrap">
+                    Closure
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-[13px]">
+                {auditPagination.pageItems.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={5}
+                      className="px-5 py-8 text-center text-xs text-slate-500"
+                    >
+                      <div>No engagements match your current filters.</div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuditSearchQuery('');
+                          setAuditStageFilter('ALL');
+                          setAuditTypeFilter('ALL');
+                        }}
+                        className="mt-2 rounded-md border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      >
+                        Clear Filters
+                      </button>
+                    </td>
+                  </tr>
+                ) : (
+                  auditPagination.pageItems.map(
+                    ({
+                      audit: aud,
+                      readiness: audReady,
+                      openCriticalCount,
+                      openHighCount,
+                      pendingRetestCount,
+                    }) => {
+                      const isSelected = aud.id === activeAudit.id;
+                      return (
+                        <tr
+                          key={aud.id}
+                          tabIndex={0}
+                          role="button"
+                          aria-pressed={isSelected}
+                          onClick={() => {
+                            setSelectedAuditId(aud.id);
+                            setExpandedFindingId(aud.findings[0]?.id || null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setSelectedAuditId(aud.id);
+                              setExpandedFindingId(aud.findings[0]?.id || null);
+                            }
+                          }}
+                          className={`cursor-pointer transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-slate-900 focus-visible:-outline-offset-2 ${
+                            isSelected
+                              ? 'bg-slate-100/80'
+                              : 'hover:bg-slate-50/80'
+                          }`}
+                        >
+                          <td className="py-2.5 pl-5 pr-3 min-w-[220px]">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`inline-flex h-4 w-4 items-center justify-center rounded-full border shrink-0 ${
+                                  isSelected
+                                    ? 'border-slate-900 bg-slate-900 text-white'
+                                    : 'border-slate-300 bg-white'
+                                }`}
+                                aria-hidden="true"
+                              >
+                                {isSelected && <Check className="h-2.5 w-2.5" />}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className={`truncate ${
+                                      isSelected
+                                        ? 'font-semibold text-slate-950'
+                                        : 'font-medium text-slate-900'
+                                    }`}
+                                  >
+                                    {aud.title}
+                                  </span>
+                                  {pendingRetestCount > 0 && (
+                                    <span className="text-[11px] font-medium text-blue-600 whitespace-nowrap shrink-0">
+                                      · {pendingRetestCount} retest req
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-500 truncate">
+                                  {aud.assessmentType} · {aud.reportVersion}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-xs text-slate-700 font-mono tabular-nums whitespace-nowrap">
+                            {aud.stage === 'Stage 2'
+                              ? `Stage 2 · #${aud.currentIteration}`
+                              : aud.stage}
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-xs font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                            {aud.scopeAssets.length}
+                          </td>
+                          <td className="py-2.5 px-3 text-right text-xs font-mono tabular-nums whitespace-nowrap">
+                            <span
+                              className={`font-semibold ${
+                                openCriticalCount > 0
+                                  ? SEVERITY_TEXT_CLASS.Critical
+                                  : 'text-slate-300'
+                              }`}
+                            >
+                              {openCriticalCount}C
+                            </span>{' '}
+                            <span className="text-slate-200">/</span>{' '}
+                            <span
+                              className={`font-semibold ${
+                                openHighCount > 0
+                                  ? SEVERITY_TEXT_CLASS.High
+                                  : 'text-slate-300'
+                              }`}
+                            >
+                              {openHighCount}H
+                            </span>
+                          </td>
+                          <td className="py-2.5 pl-3 pr-5 text-right text-xs font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                            <div className="inline-flex items-center gap-2">
+                              <div className="hidden sm:block w-14 h-1.5 rounded-full bg-slate-200/80 overflow-hidden">
+                                <div
+                                  className="h-full bg-green-700"
+                                  style={{ width: `${audReady.percentage}%` }}
+                                />
+                              </div>
+                              <span>
+                                {audReady.closedCount}/{audReady.total} (
+                                {audReady.percentage}%)
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    }
+                  )
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Pagination Footer */}
+          <div className="border-t border-slate-100 px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+            <div className="flex items-center gap-3 font-mono tabular-nums">
+              <span>
+                Showing {auditPagination.startIndex}–{auditPagination.endIndex}{' '}
+                of {auditPagination.total}
+              </span>
+              <select
+                value={auditPageSize}
+                onChange={(e) => setAuditPageSize(Number(e.target.value))}
+                aria-label="Engagements per page"
+                className="rounded border border-slate-200 bg-white px-2 py-0.5 text-xs text-slate-700"
+              >
+                <option value={5}>5 / page</option>
+                <option value={10}>10 / page</option>
+                <option value={25}>25 / page</option>
+              </select>
+            </div>
+
+            <div className="flex items-center gap-1.5 font-mono tabular-nums">
+              <button
+                type="button"
+                disabled={auditPagination.page <= 1}
+                onClick={() => setAuditPage((p) => Math.max(1, p - 1))}
+                aria-label="Previous engagements page"
+                className="rounded-md border border-slate-200 bg-white p-1 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+              <span className="px-2">
+                Page {auditPagination.page} / {auditPagination.totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={auditPagination.page >= auditPagination.totalPages}
+                onClick={() =>
+                  setAuditPage((p) =>
+                    Math.min(auditPagination.totalPages, p + 1)
+                  )
+                }
+                aria-label="Next engagements page"
+                className="rounded-md border border-slate-200 bg-white p-1 text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </div>
 
         {/* Active Audit Summary & Downloads Center */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Posture & Progress */}
-          <div className="lg:col-span-1 rounded-xl border border-slate-200 bg-white p-6 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-bold text-slate-900">
+          <div className="lg:col-span-1 rounded-lg border border-slate-200 bg-white p-6 space-y-4">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
                 Remediation Posture
               </h2>
-              <span className="font-mono text-xs font-semibold text-slate-700">
+              <div className="font-mono text-[11px] text-slate-400 mt-0.5">
                 {activeAudit.reportVersion}
-              </span>
+              </div>
             </div>
 
             <div>
@@ -418,35 +982,65 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
                     2. Stage 2 Iteration Trackers & Drafts
                   </div>
                   <p className="text-xs text-slate-600 mt-1">
-                    Working review draft with inline discussion notes and multi-iteration status columns.
+                    Latest working draft and retest tracker, plus on-demand snapshots for prior rounds.
                   </p>
                 </div>
-                <div className="space-y-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      generateWordReportDocx(
-                        activeAudit,
-                        client,
-                        branding,
-                        'draft'
-                      )
-                    }
-                    className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
-                  >
-                    <FileText className="h-3.5 w-3.5 text-amber-600" />
-                    Download Review Draft (.DOCX)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      generateExcelTrackerXlsx(activeAudit, client, branding)
-                    }
-                    className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
-                  >
-                    <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
-                    Retest Iteration #{activeAudit.currentIteration} (.XLSX)
-                  </button>
+                <div className="space-y-2">
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void generateWordReportDocx(
+                          activeAudit,
+                          client,
+                          branding,
+                          'draft'
+                        );
+                        markDownloaded('latest-docx');
+                      }}
+                      className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+                    >
+                      <FileText className="h-3.5 w-3.5 text-amber-600" />
+                      {activeAudit.currentIteration > 0
+                        ? `Latest Review Draft #${activeAudit.currentIteration} (.DOCX)`
+                        : 'Download Review Draft (.DOCX)'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        generateExcelTrackerXlsx(activeAudit, client, branding);
+                        markDownloaded('latest-xlsx');
+                      }}
+                      className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 tabular-nums"
+                    >
+                      <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
+                      {activeAudit.currentIteration > 0
+                        ? `Latest Retest Tracker #${activeAudit.currentIteration} (.XLSX)`
+                        : 'Baseline Tracker #0 (.XLSX)'}
+                    </button>
+                  </div>
+
+                  {iterationHistory.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => setHistoryModalOpen(true)}
+                      className="w-full flex items-center justify-between pt-2 border-t border-slate-200/80 text-[11px] font-medium text-slate-700 hover:text-slate-900 transition-colors whitespace-nowrap"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <History className="h-3.5 w-3.5 text-slate-500" />
+                        <span>View Iteration History</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-500 tabular-nums">
+                        {iterationHistory.length}{' '}
+                        {iterationHistory.length === 1 ? 'round' : 'rounds'}
+                        <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                      </span>
+                    </button>
+                  ) : (
+                    <p className="pt-2 border-t border-slate-200/80 text-[11px] text-slate-500">
+                      Baseline only · no prior retest rounds
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -746,6 +1340,161 @@ export const ClientPortalView: React.FC<ClientPortalViewProps> = ({
           </div>
         </div>
       </main>
+
+      {historyModalOpen && activeAudit && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          onClick={() => setHistoryModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="iteration-history-modal-title"
+            className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-5 py-4">
+              <div className="min-w-0">
+                <h3
+                  id="iteration-history-modal-title"
+                  className="text-sm font-bold text-slate-900"
+                >
+                  Stage 2 Iteration History
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500 truncate">
+                  {activeAudit.title}
+                  <span aria-hidden="true" className="mx-1.5">
+                    ·
+                  </span>
+                  <span className="tabular-nums">
+                    {iterationHistory.length}{' '}
+                    {iterationHistory.length === 1 ? 'round' : 'rounds'}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close iteration history"
+                onClick={() => setHistoryModalOpen(false)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="max-h-[60vh] overflow-y-auto overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead className="sticky top-0 bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                  <tr>
+                    <th className="px-5 py-2.5 whitespace-nowrap">Round</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">Date</th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">
+                      Lead Tester
+                    </th>
+                    <th className="px-3 py-2.5 whitespace-nowrap">Closure</th>
+                    <th className="px-5 py-2.5 text-right whitespace-nowrap">
+                      Snapshot Exports
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-xs">
+                  {iterationHistory.map((item) => {
+                    const docxKey = `${item.iterationNumber}-docx`;
+                    const xlsxKey = `${item.iterationNumber}-xlsx`;
+                    const isLatest =
+                      item.iterationNumber === activeAudit.currentIteration;
+                    return (
+                      <tr
+                        key={item.iterationNumber}
+                        className="hover:bg-slate-50 transition-colors"
+                      >
+                        <td className="px-5 py-3 whitespace-nowrap">
+                          <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                            Retest #{item.iterationNumber}
+                          </span>
+                          {isLatest && (
+                            <span className="ml-2 text-[11px] font-medium text-slate-500">
+                              Latest
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-3 font-mono text-[11px] text-slate-600 tabular-nums whitespace-nowrap">
+                          {item.date}
+                        </td>
+                        <td className="px-3 py-3 text-slate-700 whitespace-nowrap">
+                          {item.leadTester}
+                        </td>
+                        <td className="px-3 py-3 font-mono text-[11px] text-slate-700 tabular-nums whitespace-nowrap">
+                          {item.closedCount}/{item.totalCount} closed
+                        </td>
+                        <td className="px-5 py-3 whitespace-nowrap">
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSnapshotDownload(
+                                  item.iterationNumber,
+                                  'docx'
+                                )
+                              }
+                              title={`Download Draft snapshot as of Retest #${item.iterationNumber}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors whitespace-nowrap"
+                            >
+                              {lastDownloadedKey === docxKey ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-600" />
+                                  Saved
+                                </>
+                              ) : (
+                                '.docx'
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSnapshotDownload(
+                                  item.iterationNumber,
+                                  'xlsx'
+                                )
+                              }
+                              title={`Download Tracker snapshot as of Retest #${item.iterationNumber}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors whitespace-nowrap"
+                            >
+                              {lastDownloadedKey === xlsxKey ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-600" />
+                                  Saved
+                                </>
+                              ) : (
+                                '.xlsx'
+                              )}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 border-t border-slate-200 bg-slate-50 px-5 py-3">
+              <p className="text-[11px] text-slate-500">
+                Snapshot exports recreate each round as of that iteration with{' '}
+                <span className="font-mono text-slate-600">_SNAPSHOT</span>{' '}
+                filenames.
+              </p>
+              <button
+                type="button"
+                onClick={() => setHistoryModalOpen(false)}
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -106,9 +106,18 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       });
     }
 
+    // Precompute audit counts in O(A) so 100+ clients stay instant
+    const auditCountByClient = new Map<string, number>();
+    for (const audit of audits) {
+      auditCountByClient.set(
+        audit.clientId,
+        (auditCountByClient.get(audit.clientId) || 0) + 1
+      );
+    }
+
     // 3. Clients
     for (const client of clients) {
-      const count = audits.filter((a) => a.clientId === client.id).length;
+      const count = auditCountByClient.get(client.id) || 0;
       items.push({
         id: `client-${client.id}`,
         group: 'Clients',
@@ -142,10 +151,20 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       {
         id: 'act-portfolio',
         group: 'Quick Actions',
-        title: 'Go to Portfolio Command Center',
-        subtitle: 'Executive KPIs, burndown charts & client portfolio matrices',
+        title: 'Go to Portfolio Overview',
+        subtitle: 'Executive KPIs, burndown charts & paginated engagements table',
         onSelect: () => {
           onSelectSection('portfolio');
+          onClose();
+        },
+      },
+      {
+        id: 'act-clients',
+        group: 'Quick Actions',
+        title: `Browse All Clients Directory (${clients.length})`,
+        subtitle: 'Search, filter by industry/risk, pin favorites, and paginate clients',
+        onSelect: () => {
+          onSelectSection('clients');
           onClose();
         },
       },
@@ -190,6 +209,16 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         },
       },
       {
+        id: 'act-templates',
+        group: 'Quick Actions',
+        title: 'Open Report Template Studio',
+        subtitle: 'Customize report sections, boilerplate merge tokens, and live A4 preview',
+        onSelect: () => {
+          onSelectSection('templates');
+          onClose();
+        },
+      },
+      {
         id: 'act-branding',
         group: 'Quick Actions',
         title: 'Open Report Branding & Signatory Settings',
@@ -217,20 +246,35 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     onInsertLibraryItem,
   ]);
 
-  const filteredItems = useMemo(() => {
+  const { filteredItems, totalMatches } = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) {
-      // Show compact curated defaults across categories
-      const findings = allItems.filter((i) => i.group === 'Findings').slice(0, 5);
+      // Compact curated defaults across categories even with 100+ clients
+      const clientsGroup = allItems
+        .filter((i) => i.group === 'Clients')
+        .slice(0, 4);
       const engagements = allItems
         .filter((i) => i.group === 'Engagements')
-        .slice(0, 4);
+        .slice(0, 5);
+      const findings = allItems
+        .filter((i) => i.group === 'Findings')
+        .slice(0, 5);
       const actions = allItems
         .filter((i) => i.group === 'Quick Actions')
         .slice(0, 4);
-      return [...findings, ...engagements, ...actions];
+      const combined = [...actions, ...clientsGroup, ...engagements, ...findings];
+      return { filteredItems: combined, totalMatches: allItems.length };
     }
-    return allItems
+
+    const groupPriority: Record<PaletteItem['group'], number> = {
+      Clients: 1,
+      Engagements: 2,
+      Findings: 3,
+      'Knowledge Base': 4,
+      'Quick Actions': 5,
+    };
+
+    const matches = allItems
       .filter(
         (item) =>
           item.title.toLowerCase().includes(q) ||
@@ -238,7 +282,17 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
           (item.meta && item.meta.toLowerCase().includes(q)) ||
           item.group.toLowerCase().includes(q)
       )
-      .slice(0, 18);
+      .sort((a, b) => {
+        const aStarts = a.title.toLowerCase().startsWith(q) ? 0 : 1;
+        const bStarts = b.title.toLowerCase().startsWith(q) ? 0 : 1;
+        if (aStarts !== bStarts) return aStarts - bStarts;
+        return groupPriority[a.group] - groupPriority[b.group];
+      });
+
+    return {
+      filteredItems: matches.slice(0, 20),
+      totalMatches: matches.length,
+    };
   }, [allItems, query]);
 
   useEffect(() => {
@@ -298,7 +352,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white shadow-2xl overflow-hidden"
+        className="w-full max-w-2xl rounded-lg border border-slate-200 bg-white shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Search Input Header */}
@@ -378,7 +432,11 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         {/* Keyboard Hints Footer */}
         <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-4 py-2 text-[11px] text-slate-500 font-mono">
           <span>↑/↓ Navigate · Enter Open · Esc Close</span>
-          <span>{filteredItems.length} result(s)</span>
+          <span>
+            {query.trim()
+              ? `Showing ${filteredItems.length} of ${totalMatches} match(es)`
+              : `${clients.length} clients · ${audits.length} audits`}
+          </span>
         </div>
       </div>
     </div>
