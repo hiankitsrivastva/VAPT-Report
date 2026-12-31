@@ -44,6 +44,8 @@ import {
   ComplianceSettings,
   ReusableLibraryItem,
   ReportTemplate,
+  NotificationPreferences,
+  NotificationTarget,
 } from './types/vapt';
 import { INITIAL_VAPT_STATE, makeTerminalSvgDataUrl } from './data/seedData';
 import {
@@ -81,6 +83,13 @@ import {
   MainSection,
   AuditTab,
 } from './components/EnterpriseSidebar';
+import { NotificationsCenter } from './components/NotificationsCenter';
+import {
+  MAX_STORED_EVENTS,
+  createEventNotification,
+} from './utils/notifications';
+import { PaginatedA4Report } from './components/PaginatedA4Report';
+import { LogoUploadControl } from './components/LogoUploadControl';
 
 const STORAGE_KEY = 'aegis_vapt_workspace_v1';
 const SIDEBAR_COLLAPSED_KEY = 'aegis_vapt_sidebar_collapsed';
@@ -148,6 +157,11 @@ export default function App() {
   });
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [showAuditAnalytics, setShowAuditAnalytics] = useState(false);
+  const [deliverablesTemplateId, setDeliverablesTemplateId] = useState(
+    'preset-formal-vapt'
+  );
+  const [showDeliverablesPreview, setShowDeliverablesPreview] = useState(false);
+  const deliverablesPrintRef = useRef<(() => void) | null>(null);
 
   // Findings tab sub-states
   const [groupingMode, setGroupingMode] = useState<'vulnerability' | 'asset'>(
@@ -251,9 +265,110 @@ export default function App() {
     });
   };
 
+  const handleUpdateClientLogo = (
+    clientId: string,
+    logoDataUrl: string | undefined
+  ) => {
+    setState((prev) => ({
+      ...prev,
+      clients: prev.clients.map((c) =>
+        c.id === clientId ? { ...c, logoDataUrl } : c
+      ),
+    }));
+  };
+
   const customReportTemplates = state.reportTemplates || [];
 
+  const pushEventNotification = (
+    input: Parameters<typeof createEventNotification>[0]
+  ) => {
+    const evt = createEventNotification(input);
+    setState((prev) => ({
+      ...prev,
+      notifications: [evt, ...(prev.notifications || [])].slice(
+        0,
+        MAX_STORED_EVENTS
+      ),
+    }));
+  };
+
+  const handleMarkNotificationsRead = (ids: string[]) => {
+    if (ids.length === 0) return;
+    setState((prev) => ({
+      ...prev,
+      notificationReadIds: Array.from(
+        new Set([...(prev.notificationReadIds || []), ...ids])
+      ),
+    }));
+  };
+
+  const handleDismissNotification = (id: string) => {
+    setState((prev) => ({
+      ...prev,
+      notificationDismissedIds: Array.from(
+        new Set([...(prev.notificationDismissedIds || []), id])
+      ),
+    }));
+  };
+
+  const handleClearReadEventNotifications = () => {
+    setState((prev) => {
+      const readSet = new Set(prev.notificationReadIds || []);
+      const remainingEvents = (prev.notifications || []).filter(
+        (evt) => !readSet.has(evt.id)
+      );
+      const liveReadIds = (prev.notificationReadIds || []).filter((id) =>
+        id.startsWith('live:')
+      );
+      return {
+        ...prev,
+        notifications: remainingEvents,
+        notificationReadIds: liveReadIds,
+      };
+    });
+  };
+
+  const handleUpdateNotificationPrefs = (next: NotificationPreferences) => {
+    setState((prev) => ({
+      ...prev,
+      notificationPrefs: next,
+    }));
+  };
+
+  const handleNavigateFromNotification = (target: NotificationTarget) => {
+    setClientPortalMode(false);
+    if (target.section === 'audit' && target.auditId) {
+      const aud = state.audits.find((a) => a.id === target.auditId);
+      if (aud) {
+        setSelectedClientId(target.clientId || aud.clientId);
+        setSelectedAuditId(aud.id);
+        setMainSection('audit');
+        const mappedTab: AuditTab =
+          target.auditTab === 'retest'
+            ? 'retesting'
+            : target.auditTab === 'deliverables'
+            ? 'deliverables'
+            : 'findings';
+        setAuditTab(mappedTab);
+        if (target.findingId) {
+          setFindingSearchQuery('');
+          setFindingSeverityFilter('ALL');
+          setFindingStatusFilter('ALL');
+          setGroupingMode('vulnerability');
+          setSelectedFindingId(target.findingId);
+        } else {
+          setSelectedFindingId(aud.findings[0]?.id || '');
+        }
+        return;
+      }
+    }
+    setMainSection(target.section);
+  };
+
   const handleSaveReportTemplate = (template: ReportTemplate) => {
+    const existed = (state.reportTemplates || []).some(
+      (t) => t.id === template.id
+    );
     setState((prev) => {
       const current = prev.reportTemplates || [];
       const exists = current.some((t) => t.id === template.id);
@@ -263,6 +378,13 @@ export default function App() {
           ? current.map((t) => (t.id === template.id ? template : t))
           : [...current, template],
       };
+    });
+    pushEventNotification({
+      categoryLabel: 'Template',
+      title: `${existed ? 'Updated' : 'Saved'} template: ${template.name}`,
+      detail: `${template.category} · ${template.sections.filter((s) => s.enabled).length} enabled section(s)`,
+      severity: 'info',
+      target: { section: 'templates' },
     });
   };
 
@@ -1118,6 +1240,22 @@ export default function App() {
     const addedLibIds = new Set(finalItems.map((i) => i.id));
     setSelectedLibraryIds((prev) => prev.filter((id) => !addedLibIds.has(id)));
 
+    const targetClientName =
+      clientById.get(targetClientId)?.name || 'Client';
+    pushEventNotification({
+      categoryLabel: 'Report Update',
+      title: `Added ${createdFindings.length} finding${createdFindings.length === 1 ? '' : 's'} to ${targetAudit.title}`,
+      detail: `${targetClientName} · Host ${host}${skippedCount > 0 ? ` · Skipped ${skippedCount} duplicate(s)` : ''}`,
+      severity: 'success',
+      target: {
+        section: 'audit',
+        clientId: targetClientId,
+        auditId: targetAuditId,
+        auditTab: 'findings',
+        findingId: createdFindings[0]?.id,
+      },
+    });
+
     return { inserted: createdFindings, skippedCount };
   };
 
@@ -1251,6 +1389,19 @@ export default function App() {
       ...prev,
       audits: [created, ...prev.audits],
     }));
+    const clientName = clientById.get(created.clientId)?.name || 'Client';
+    pushEventNotification({
+      categoryLabel: 'New Report',
+      title: `Created report: ${created.title}`,
+      detail: `${clientName} · ${created.assessmentType}`,
+      severity: 'info',
+      target: {
+        section: 'audit',
+        clientId: created.clientId,
+        auditId: created.id,
+        auditTab: 'findings',
+      },
+    });
     setSelectedAuditId(created.id);
     setSelectedClientId(created.clientId);
     setShowNewAuditModal(false);
@@ -1353,6 +1504,22 @@ export default function App() {
           updateAudit({
             ...targetAudit,
             findings: updatedFindings,
+          });
+          const reqFinding = targetAudit.findings.find((f) => f.id === findId);
+          pushEventNotification({
+            categoryLabel: 'Retest Request',
+            title: reqFinding
+              ? `${reqFinding.findingCode}: ${reqFinding.title}`
+              : 'New client retest request',
+            detail: `${activeClient.name} · ${targetAudit.title} · Requested by ${payload.requestedBy}`,
+            severity: 'warning',
+            target: {
+              section: 'audit',
+              clientId: activeClient.id,
+              auditId: audId,
+              auditTab: 'retest',
+              findingId: findId,
+            },
           });
         }}
         onExitPortal={() => setClientPortalMode(false)}
@@ -1529,6 +1696,20 @@ export default function App() {
                 Ctrl+K
               </kbd>
             </button>
+
+            <NotificationsCenter
+              clients={state.clients}
+              audits={state.audits}
+              events={state.notifications || []}
+              readIds={state.notificationReadIds || []}
+              dismissedIds={state.notificationDismissedIds || []}
+              prefs={state.notificationPrefs}
+              onMarkRead={handleMarkNotificationsRead}
+              onDismiss={handleDismissNotification}
+              onClearReadEvents={handleClearReadEventNotifications}
+              onUpdatePrefs={handleUpdateNotificationPrefs}
+              onNavigate={handleNavigateFromNotification}
+            />
 
             <button
               type="button"
@@ -1966,6 +2147,7 @@ export default function App() {
                 setNewAuditClientSearch('');
                 setShowNewAuditModal(true);
               }}
+              onUpdateClientLogo={handleUpdateClientLogo}
             />
           )}
 
@@ -3810,27 +3992,121 @@ export default function App() {
                     </div>
 
                     <div className="rounded-lg border border-slate-200 bg-white p-6 flex flex-col justify-between space-y-4">
-                      <div className="space-y-2">
-                        <div className="text-xs font-mono uppercase tracking-wider text-slate-500 font-semibold">
-                          Executive Print Layout
+                      <div className="space-y-3">
+                        <div className="space-y-1">
+                          <div className="text-xs font-mono uppercase tracking-wider text-slate-500 font-semibold">
+                            Paginated A4 Print-to-PDF Builder
+                          </div>
+                          <h3 className="text-base font-bold text-slate-900">
+                            Live A4 Preview & Print-Ready PDF
+                          </h3>
+                          <p className="text-xs text-slate-600 leading-relaxed">
+                            Preview dual logos, Table of Contents with page numbers, CVSS risk-rating table, and one vulnerability per A4 page before saving as PDF.
+                          </p>
                         </div>
-                        <h3 className="text-base font-bold text-slate-900">
-                          Print-Ready PDF Report View
-                        </h3>
-                        <p className="text-xs text-slate-600 leading-relaxed">
-                          Triggers the print-optimized executive stylesheet hiding navigation chrome for direct Save-as-PDF archiving.
-                        </p>
+
+                        <select
+                          value={deliverablesTemplateId}
+                          onChange={(e) => setDeliverablesTemplateId(e.target.value)}
+                          aria-label="Select report template for PDF preview"
+                          className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                        >
+                          {[...DEFAULT_REPORT_TEMPLATES, ...customReportTemplates].map(
+                            (tpl) => (
+                              <option key={tpl.id} value={tpl.id}>
+                                {tpl.name} ({tpl.category})
+                              </option>
+                            )
+                          )}
+                        </select>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => window.print()}
-                        className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-900 hover:bg-slate-100"
-                      >
-                        <Printer className="h-4 w-4" />
-                        Print / Save Executive PDF View
-                      </button>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowDeliverablesPreview((v) => !v)}
+                          className="flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-xs font-semibold text-slate-900 hover:bg-slate-50"
+                        >
+                          <FileText className="h-4 w-4 text-slate-600" />
+                          {showDeliverablesPreview ? 'Hide Preview' : 'Live A4 Preview'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!showDeliverablesPreview) {
+                              setShowDeliverablesPreview(true);
+                              window.setTimeout(() => {
+                                deliverablesPrintRef.current?.();
+                              }, 250);
+                            } else {
+                              deliverablesPrintRef.current?.();
+                            }
+                          }}
+                          className="flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2.5 text-xs font-semibold text-white hover:bg-slate-800"
+                        >
+                          <Printer className="h-4 w-4" />
+                          Print / Save PDF
+                        </button>
+                      </div>
                     </div>
                   </div>
+
+                  {/* Dual Logos Bar + Optional Inline Paginated A4 Preview */}
+                  <div className="rounded-lg border border-slate-200 bg-white p-5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-bold text-slate-900">
+                          Report Cover & Running Header Logos
+                        </h4>
+                        <p className="text-[11px] text-slate-500">
+                          Stored locally in your browser and applied to A4 PDF previews and Word (.docx) exports.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1 border-t border-slate-100">
+                      <LogoUploadControl
+                        label="Audit Firm Logo"
+                        helperText={state.branding.auditFirmName}
+                        fallbackText={state.branding.logoText || state.branding.auditFirmName}
+                        logoDataUrl={state.branding.logoDataUrl}
+                        onChange={(url) =>
+                          setState((prev) => ({
+                            ...prev,
+                            branding: { ...prev.branding, logoDataUrl: url },
+                          }))
+                        }
+                      />
+                      {activeClient && (
+                        <LogoUploadControl
+                          label="Client Organization Logo"
+                          helperText={activeClient.name}
+                          fallbackText={activeClient.name}
+                          logoDataUrl={activeClient.logoDataUrl}
+                          onChange={(url) =>
+                            handleUpdateClientLogo(activeClient.id, url)
+                          }
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  {showDeliverablesPreview && (() => {
+                    const selectedTpl =
+                      [...DEFAULT_REPORT_TEMPLATES, ...customReportTemplates].find(
+                        (t) => t.id === deliverablesTemplateId
+                      ) || DEFAULT_REPORT_TEMPLATES[0];
+                    return (
+                      <PaginatedA4Report
+                        template={selectedTpl}
+                        audit={activeAudit}
+                        client={activeClient}
+                        branding={state.branding}
+                        onTriggerPrintReady={(fn) => {
+                          deliverablesPrintRef.current = fn;
+                        }}
+                      />
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -4065,7 +4341,22 @@ export default function App() {
                 </p>
               </div>
 
-              <div className="rounded-lg border border-slate-200 bg-white p-6 space-y-4">
+              <div className="rounded-lg border border-slate-200 bg-white p-6 space-y-5">
+                <div className="pb-4 border-b border-slate-100">
+                  <LogoUploadControl
+                    label="Audit Firm Logo (Cover & Running Headers)"
+                    helperText="PNG, JPG, WebP, or SVG · Stored locally for A4 PDF previews and DOCX reports"
+                    fallbackText={state.branding.logoText || state.branding.auditFirmName}
+                    logoDataUrl={state.branding.logoDataUrl}
+                    onChange={(url) =>
+                      setState((prev) => ({
+                        ...prev,
+                        branding: { ...prev.branding, logoDataUrl: url },
+                      }))
+                    }
+                  />
+                </div>
+
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">

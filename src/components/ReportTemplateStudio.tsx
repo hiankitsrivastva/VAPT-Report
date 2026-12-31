@@ -55,6 +55,7 @@ import {
   readFileAsBase64,
   validateTemplateImportFile,
 } from '../utils/templateImporter';
+import { PaginatedA4Report } from './PaginatedA4Report';
 
 interface ReportTemplateStudioProps {
   clients: ClientOrganization[];
@@ -262,6 +263,7 @@ export const ReportTemplateStudio: React.FC<ReportTemplateStudioProps> = ({
   );
 
   const [mode, setMode] = useState<'gallery' | 'studio'>('gallery');
+  const printReportRef = useRef<(() => void) | null>(null);
   const [galleryFilter, setGalleryFilter] =
     useState<TemplateGalleryFilter>('ALL');
   const [gallerySearch, setGallerySearch] = useState('');
@@ -750,7 +752,13 @@ export const ReportTemplateStudio: React.FC<ReportTemplateStudioProps> = ({
         });
         setMode('studio');
         setGenerateModalTemplate(null);
-        setTimeout(() => window.print(), 200);
+        setTimeout(() => {
+          if (printReportRef.current) {
+            printReportRef.current();
+          } else {
+            window.print();
+          }
+        }, 250);
         setExporting(false);
         return;
       }
@@ -1434,313 +1442,16 @@ export const ReportTemplateStudio: React.FC<ReportTemplateStudioProps> = ({
               </div>
             </div>
 
-            {/* A4 Paper Sheet */}
-            <div className="rounded-lg border border-slate-200 bg-slate-100/80 p-4 sm:p-8 flex justify-center">
-              <article
-                aria-label="Live A4 Report Preview"
-                className="w-full max-w-[720px] min-h-[780px] rounded-sm border border-slate-200 bg-white shadow-md p-8 sm:p-10 flex flex-col justify-between gap-8"
-              >
-                <div className="space-y-6">
-                  {/* Running Header */}
-                  <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-200">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="flex h-7 w-7 items-center justify-center rounded-md bg-slate-900 text-white font-display font-bold text-[11px] shrink-0">
-                        {branding.logoText || 'AV'}
-                      </div>
-                      <span className="font-display text-xs font-semibold text-slate-900 truncate">
-                        {branding.auditFirmName}
-                      </span>
-                    </div>
-                    <span className="font-mono text-[10px] text-slate-500 whitespace-nowrap shrink-0">
-                      {isDraftPreview
-                        ? 'DRAFT — REVIEW ONLY'
-                        : branding.documentClassification}
-                    </span>
-                  </div>
-
-                  {/* Optional Draft Notice */}
-                  {isDraftPreview && (
-                    <div className="rounded-sm bg-amber-50 border border-amber-200 px-3 py-1.5 text-center font-mono text-[11px] font-semibold text-amber-800">
-                      WORKING DRAFT — UNFINALIZED REVIEW DOCUMENT
-                    </div>
-                  )}
-
-                  {/* Cover Title Block */}
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-medium text-slate-500">
-                      {draft.category} · {previewAudit?.reportVersion || 'v1.0'} · ~{draft.estimatedPages} pages
-                    </div>
-                    <h3 className="font-display text-2xl font-bold tracking-tight text-slate-900">
-                      {draft.name || 'Untitled Report Template'}
-                    </h3>
-                    <p className="text-xs text-slate-600 tabular-nums">
-                      Prepared for {previewClient?.name || 'Client Organization'}
-                      {' · '}
-                      {previewAudit?.title || 'VAPT Engagement'}
-                      {' · '}
-                      {previewAudit && previewAudit.currentIteration > 0
-                        ? `Retest Iteration #${previewAudit.currentIteration}`
-                        : 'Baseline Assessment'}
-                    </p>
-                  </div>
-
-                  {/* Ordered Enabled Sections */}
-                  {activeSections.length === 0 ? (
-                    <div className="rounded-md border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500">
-                      No report sections are enabled. Toggle at least one section in the left panel to preview and export.
-                    </div>
-                  ) : (
-                    <div className="space-y-5">
-                      {activeSections.map((sec, i) => {
-                        const resolved = previewTokens
-                          ? resolveTemplateTokens(sec.boilerplate, previewTokens)
-                          : sec.boilerplate;
-
-                        return (
-                          <section
-                            key={sec.id}
-                            className="pt-4 border-t border-slate-100 space-y-2.5"
-                          >
-                            <h4 className="font-display text-[13px] font-semibold text-slate-900 tabular-nums">
-                              {i + 1}. {sec.title}
-                            </h4>
-                            <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-wrap">
-                              {resolved}
-                            </p>
-
-                            {/* Contextual Rich Preview Blocks */}
-                            {sec.id === 'exec-summary' && previewReadiness && (
-                              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 pt-1">
-                                {(
-                                  [
-                                    ['Critical', previewSevCounts.Critical],
-                                    ['High', previewSevCounts.High],
-                                    ['Medium', previewSevCounts.Medium],
-                                    ['Low', previewSevCounts.Low],
-                                    ['Info', previewSevCounts.Info],
-                                  ] as const
-                                ).map(([sev, count]) => (
-                                  <div
-                                    key={sev}
-                                    className="rounded-sm border border-slate-200 px-2.5 py-2 text-center"
-                                  >
-                                    <div
-                                      className={`text-[10px] font-medium ${SEVERITY_TEXT_CLASS[sev]}`}
-                                    >
-                                      {sev}
-                                    </div>
-                                    <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 mt-0.5">
-                                      {count}
-                                    </div>
-                                  </div>
-                                ))}
-                                <div className="rounded-sm border border-slate-200 bg-slate-50 px-2.5 py-2 text-center">
-                                  <div className="text-[10px] font-medium text-slate-600">
-                                    Closed
-                                  </div>
-                                  <div className="font-mono text-sm font-semibold tabular-nums text-slate-900 mt-0.5">
-                                    {previewReadiness.percentage}%
-                                  </div>
-                                </div>
-                              </div>
-                            )}
-
-                            {sec.id === 'methodology' && (
-                              <div className="flex flex-wrap gap-1.5 pt-1">
-                                {(
-                                  [
-                                    ['Critical', '9.0–10.0'],
-                                    ['High', '7.0–8.9'],
-                                    ['Medium', '4.0–6.9'],
-                                    ['Low', '0.1–3.9'],
-                                    ['Info', '0.0'],
-                                  ] as const
-                                ).map(([sev, range]) => (
-                                  <span
-                                    key={sev}
-                                    className="rounded-sm px-2 py-1 text-[10px] font-semibold text-white tabular-nums"
-                                    style={{
-                                      backgroundColor: `#${SEVERITY_HEX[sev]}`,
-                                    }}
-                                  >
-                                    {sev} ({range})
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-
-                            {sec.id === 'doc-control' && previewAudit && (
-                              <div className="overflow-x-auto pt-1">
-                                <table className="w-full text-[11px] border-collapse">
-                                  <thead>
-                                    <tr className="bg-slate-900 text-white text-left">
-                                      <th className="px-2.5 py-1.5 font-medium">Version</th>
-                                      <th className="px-2.5 py-1.5 font-medium">Date</th>
-                                      <th className="px-2.5 py-1.5 font-medium">Lead Auditor</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-slate-100 border border-slate-200">
-                                    <tr>
-                                      <td className="px-2.5 py-1.5 font-mono">
-                                        {previewAudit.reportVersion}
-                                      </td>
-                                      <td className="px-2.5 py-1.5 font-mono tabular-nums">
-                                        {previewAudit.startDate}
-                                      </td>
-                                      <td className="px-2.5 py-1.5">
-                                        {previewAudit.leadAuditor}
-                                      </td>
-                                    </tr>
-                                  </tbody>
-                                </table>
-                              </div>
-                            )}
-
-                            {sec.id === 'scope' && previewAudit && (
-                              <div className="rounded-sm border border-slate-200 bg-slate-50/60 px-3 py-2 text-[11px] text-slate-600 tabular-nums">
-                                <strong className="text-slate-900">
-                                  {previewAudit.scopeAssets.length} in-scope asset(s)
-                                </strong>
-                                {previewAudit.scopeAssets.length > 0 && (
-                                  <span>
-                                    {' · '}
-                                    {previewAudit.scopeAssets
-                                      .slice(0, 3)
-                                      .map((a) => a.identifier)
-                                      .join(', ')}
-                                    {previewAudit.scopeAssets.length > 3
-                                      ? ` (+${previewAudit.scopeAssets.length - 3} more)`
-                                      : ''}
-                                  </span>
-                                )}
-                              </div>
-                            )}
-
-                            {sec.id === 'compliance' && previewAudit && (
-                              <div className="text-[11px] text-slate-600">
-                                <strong className="text-slate-800">
-                                  Active frameworks:
-                                </strong>{' '}
-                                {[
-                                  previewAudit.complianceSettings.cvss
-                                    ? 'CVSS v3.1/v4.0'
-                                    : null,
-                                  previewAudit.complianceSettings.owasp
-                                    ? getContextualOwaspLabel(
-                                        previewAudit.assessmentType
-                                      )
-                                    : null,
-                                  previewAudit.complianceSettings.cweMitre
-                                    ? 'CWE/MITRE'
-                                    : null,
-                                  previewAudit.complianceSettings.certIn
-                                    ? 'CERT-In'
-                                    : null,
-                                  previewAudit.complianceSettings.iso27001
-                                    ? 'ISO 27001:2022'
-                                    : null,
-                                  previewAudit.complianceSettings.pciDss
-                                    ? 'PCI-DSS v4.0'
-                                    : null,
-                                  previewAudit.complianceSettings.nist80053
-                                    ? 'NIST 800-53'
-                                    : null,
-                                  previewAudit.complianceSettings.soc2
-                                    ? 'SOC 2'
-                                    : null,
-                                ]
-                                  .filter(Boolean)
-                                  .join(' · ') || 'CVSS'}
-                              </div>
-                            )}
-
-                            {sec.id === 'summary-table' && previewAudit && (
-                              <div className="overflow-x-auto pt-1">
-                                <table className="w-full text-[11px] border-collapse">
-                                  <thead>
-                                    <tr className="bg-slate-900 text-white text-left">
-                                      <th className="px-2 py-1.5 font-medium">ID</th>
-                                      <th className="px-2 py-1.5 font-medium">Finding</th>
-                                      <th className="px-2 py-1.5 font-medium">Severity</th>
-                                      <th className="px-2 py-1.5 font-medium text-right">Status</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-slate-100 border border-slate-200">
-                                    {previewAudit.findings.slice(0, 4).map((f) => (
-                                      <tr key={f.id}>
-                                        <td className="px-2 py-1.5 font-mono text-slate-500 whitespace-nowrap">
-                                          {f.findingCode}
-                                        </td>
-                                        <td className="px-2 py-1.5 text-slate-800 max-w-[240px] truncate">
-                                          {f.title}
-                                        </td>
-                                        <td className="px-2 py-1.5 whitespace-nowrap">
-                                          <span
-                                            className={`inline-block rounded-sm px-1.5 py-0.5 text-[10px] font-semibold ${SEVERITY_BADGE_CLASS[f.severity]}`}
-                                          >
-                                            {f.severity}
-                                          </span>
-                                        </td>
-                                        <td className="px-2 py-1.5 text-right text-slate-600 whitespace-nowrap">
-                                          {f.currentStatus}
-                                        </td>
-                                      </tr>
-                                    ))}
-                                    {previewAudit.findings.length === 0 && (
-                                      <tr>
-                                        <td
-                                          colSpan={4}
-                                          className="px-2 py-3 text-center text-slate-400"
-                                        >
-                                          No findings recorded for this audit yet.
-                                        </td>
-                                      </tr>
-                                    )}
-                                  </tbody>
-                                </table>
-                              </div>
-                            )}
-
-                            {sec.id === 'findings' && (
-                              <div className="rounded-sm border border-slate-200 bg-slate-50/50 px-3 py-2 text-[11px] text-slate-600">
-                                {previewAudit?.findings.length || 0} technical finding writeup(s) will render in full
-                                {draft.includePoCImages
-                                  ? ' with embedded annotated PoC screenshots.'
-                                  : ' in concise text mode (raw PoC screenshots omitted).'}
-                              </div>
-                            )}
-
-                            {sec.id === 'retest-closure' && isClosurePreview && (
-                              <div className="rounded-sm border border-emerald-200 bg-emerald-50/60 px-3.5 py-3 flex items-center justify-between gap-4 text-[11px]">
-                                <div>
-                                  <div className="font-semibold text-emerald-900">
-                                    Authorized Signatory: {branding.signatoryName}
-                                  </div>
-                                  <div className="text-emerald-800 mt-0.5">
-                                    {branding.signatoryTitle} · {branding.certInEmpanelledId}
-                                  </div>
-                                </div>
-                                <div className="font-mono font-semibold text-emerald-800 tabular-nums shrink-0">
-                                  {previewReadiness?.percentage ?? 0}% Verified
-                                </div>
-                              </div>
-                            )}
-                          </section>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                {/* Running Footer */}
-                <div className="pt-4 border-t border-slate-200 flex items-center justify-between gap-4 text-[10px] text-slate-400">
-                  <span className="truncate">{branding.confidentialityFooter}</span>
-                  <span className="font-mono tabular-nums shrink-0">
-                    {branding.certInEmpanelledId}
-                  </span>
-                </div>
-              </article>
-            </div>
+            {/* Paginated A4 Report Preview */}
+            <PaginatedA4Report
+              template={draft}
+              audit={previewAudit}
+              client={previewClient}
+              branding={branding}
+              onTriggerPrintReady={(fn) => {
+                printReportRef.current = fn;
+              }}
+            />
           </div>
           </div>
         </div>

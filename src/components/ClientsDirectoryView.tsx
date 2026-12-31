@@ -24,6 +24,7 @@ import {
   generateWordReportDocx,
 } from '../utils/reportExporter';
 import { AuditTab } from './EnterpriseSidebar';
+import { LogoUploadControl } from './LogoUploadControl';
 
 interface ClientsDirectoryViewProps {
   clients: ClientOrganization[];
@@ -35,6 +36,7 @@ interface ClientsDirectoryViewProps {
   onOpenClientPortal: (clientId: string) => void;
   onOpenNewClientModal: () => void;
   onOpenNewAuditModal: (clientId?: string) => void;
+  onUpdateClientLogo?: (clientId: string, logoDataUrl: string | undefined) => void;
 }
 
 export const ClientsDirectoryView: React.FC<ClientsDirectoryViewProps> = ({
@@ -47,6 +49,7 @@ export const ClientsDirectoryView: React.FC<ClientsDirectoryViewProps> = ({
   onOpenClientPortal,
   onOpenNewClientModal,
   onOpenNewAuditModal,
+  onUpdateClientLogo,
 }) => {
   const [query, setQuery] = useState('');
   const [industry, setIndustry] = useState('ALL');
@@ -463,6 +466,18 @@ export const ClientsDirectoryView: React.FC<ClientsDirectoryViewProps> = ({
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {onUpdateClientLogo && (
+              <div className="px-5 py-3 border-b border-slate-100 bg-slate-50/50">
+                <LogoUploadControl
+                  label="Client Report Logo"
+                  fallbackText={selectedClient.name}
+                  logoDataUrl={selectedClient.logoDataUrl}
+                  compact
+                  onChange={(url) => onUpdateClientLogo(selectedClient.id, url)}
+                />
+              </div>
+            )}
 
             <div className="px-5 py-3 border-b border-slate-100 flex items-center gap-2">
               <button

@@ -187,6 +187,138 @@ async function dataUrlToPngUint8Array(
   }
 }
 
+async function logoDataUrlToDocxImage(
+  dataUrl?: string
+): Promise<{ data: Uint8Array; width: number; height: number } | null> {
+  if (!dataUrl || typeof document === 'undefined') return null;
+  try {
+    const pngInfo = await new Promise<{
+      pngUrl: string;
+      w: number;
+      h: number;
+    } | null>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const srcW = img.naturalWidth || 160;
+        const srcH = img.naturalHeight || 56;
+        const scale = Math.min(1, 130 / srcW, 44 / srcH);
+        const w = Math.max(24, Math.round(srcW * scale));
+        const h = Math.max(16, Math.round(srcH * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = srcW;
+        canvas.height = srcH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, srcW, srcH);
+        resolve({ pngUrl: canvas.toDataURL('image/png'), w, h });
+      };
+      img.onerror = () => resolve(null);
+      img.src = dataUrl;
+    });
+    if (!pngInfo) return null;
+    const match = pngInfo.pngUrl.match(/^data:image\/png;base64,(.+)$/);
+    if (!match) return null;
+    const binary = atob(match[1]);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return { data: bytes, width: pngInfo.w, height: pngInfo.h };
+  } catch {
+    return null;
+  }
+}
+
+async function buildDualLogoCoverTable(
+  branding: BrandingSettings,
+  client: ClientOrganization
+): Promise<Table | null> {
+  const [firmImg, clientImg] = await Promise.all([
+    logoDataUrlToDocxImage(branding.logoDataUrl),
+    logoDataUrlToDocxImage(client.logoDataUrl),
+  ]);
+  if (!firmImg && !clientImg) return null;
+
+  const noBorder = { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' };
+  const borders = {
+    top: noBorder,
+    bottom: { style: BorderStyle.SINGLE, size: 6, color: 'E2E8F0' },
+    left: noBorder,
+    right: noBorder,
+  };
+
+  return new Table({
+    width: { size: 100, type: WidthType.PERCENTAGE },
+    rows: [
+      new TableRow({
+        children: [
+          new TableCell({
+            width: { size: 50, type: WidthType.PERCENTAGE },
+            borders,
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.LEFT,
+                spacing: { before: 40, after: 120 },
+                children: firmImg
+                  ? [
+                      new ImageRun({
+                        data: firmImg.data,
+                        transformation: {
+                          width: firmImg.width,
+                          height: firmImg.height,
+                        },
+                        type: 'png',
+                      }),
+                    ]
+                  : [
+                      new TextRun({
+                        text: branding.auditFirmName,
+                        bold: true,
+                        size: 22,
+                        color: '0F172A',
+                      }),
+                    ],
+              }),
+            ],
+          }),
+          new TableCell({
+            width: { size: 50, type: WidthType.PERCENTAGE },
+            borders,
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.RIGHT,
+                spacing: { before: 40, after: 120 },
+                children: clientImg
+                  ? [
+                      new ImageRun({
+                        data: clientImg.data,
+                        transformation: {
+                          width: clientImg.width,
+                          height: clientImg.height,
+                        },
+                        type: 'png',
+                      }),
+                    ]
+                  : [
+                      new TextRun({
+                        text: client.name,
+                        bold: true,
+                        size: 22,
+                        color: '334155',
+                      }),
+                    ],
+              }),
+            ],
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
 function makeCell(
   text: string,
   opts?: {
@@ -284,6 +416,7 @@ export async function generateWordReportDocx(
   }
 
   const children: (Paragraph | Table)[] = [];
+  const dualLogoTable = await buildDualLogoCoverTable(branding, client);
 
   if (customTemplate) {
     const tokenMap = buildTemplateTokenMap(audit, client, branding, today);
@@ -317,6 +450,9 @@ export async function generateWordReportDocx(
 
     for (const sec of activeSections) {
       if (sec.id === 'cover') {
+        if (dualLogoTable) {
+          children.push(dualLogoTable);
+        }
         if (isDraftMode) {
           children.push(
             new Paragraph({
@@ -719,7 +855,8 @@ export async function generateWordReportDocx(
           children.push(
             new Paragraph({
               heading: HeadingLevel.HEADING_2,
-              spacing: { before: 240, after: 100 },
+              pageBreakBefore: true,
+              spacing: { before: 120, after: 100 },
               children: [
                 new TextRun({
                   text: `${currentNum}.${i + 1} [${f.findingCode}] ${f.title}`,
@@ -964,6 +1101,9 @@ export async function generateWordReportDocx(
   // =========================================================================
   // 1. COVER PAGE (Custom tailored per Template Type)
   // =========================================================================
+  if (dualLogoTable) {
+    children.push(dualLogoTable);
+  }
   if (templateType === 'draft') {
     children.push(
       new Paragraph({
@@ -1329,7 +1469,8 @@ export async function generateWordReportDocx(
     children.push(
       new Paragraph({
         heading: HeadingLevel.HEADING_2,
-        spacing: { before: 280, after: 120 },
+        pageBreakBefore: true,
+        spacing: { before: 120, after: 120 },
         children: [
           new TextRun({
             text: `4.${i + 1} [${f.findingCode}] ${f.title}`,

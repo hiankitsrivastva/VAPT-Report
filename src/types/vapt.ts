@@ -174,6 +174,7 @@ export interface ClientOrganization {
   portalToken: string;
   portalPin?: string;
   headquarters: string;
+  logoDataUrl?: string;
 }
 
 export interface BrandingSettings {
@@ -243,6 +244,41 @@ export interface ReportTemplate {
   sections: ReportTemplateSection[];
 }
 
+export type NotificationKind =
+  | 'retest-request'
+  | 'closure-ready'
+  | 'sla-overdue'
+  | 'event';
+
+export interface NotificationTarget {
+  section: 'audit' | 'templates' | 'portfolio' | 'library';
+  clientId?: string;
+  auditId?: string;
+  auditTab?: 'findings' | 'retest' | 'deliverables';
+  findingId?: string;
+}
+
+export interface WorkspaceNotification {
+  id: string;
+  kind: NotificationKind;
+  categoryLabel: string;
+  title: string;
+  detail: string;
+  timestamp: string;
+  severity?: 'critical' | 'warning' | 'success' | 'info';
+  target?: NotificationTarget;
+  isLiveAlert?: boolean;
+}
+
+export interface NotificationPreferences {
+  retestRequests: boolean;
+  closureReady: boolean;
+  slaOverdue: boolean;
+  activityEvents: boolean;
+  criticalSlaDays: number;
+  highSlaDays: number;
+}
+
 export interface VAPTWorkspaceState {
   clients: ClientOrganization[];
   audits: Audit[];
@@ -250,4 +286,8 @@ export interface VAPTWorkspaceState {
   library: ReusableLibraryItem[];
   pinnedClientIds?: string[];
   reportTemplates?: ReportTemplate[];
+  notifications?: WorkspaceNotification[];
+  notificationReadIds?: string[];
+  notificationDismissedIds?: string[];
+  notificationPrefs?: NotificationPreferences;
 }
